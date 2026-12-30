@@ -106,6 +106,25 @@ class AudioSentinelConfig(BaseModel):
         return self
 
 
+class LprVlmConfig(BaseModel):
+    """Fail-closed configuration for optional high-res VLM license plate second-pass."""
+
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:13324"
+    model_id: str = "Qwen/Qwen3.5-4B"
+    timeout_seconds: float = Field(default=12.0, gt=0.0)
+    go2rtc_base_url: str = ""
+    min_frigate_score: float = Field(default=0.85, ge=0.0, le=1.0)
+    min_vlm_confidence: float = Field(default=0.70, ge=0.0, le=1.0)
+    crop_max_width: int = Field(default=512, ge=128, le=1024)
+    crop_max_height: int = Field(default=256, ge=64, le=512)
+    crop_padding_ratio: float = Field(default=0.15, ge=0.0, le=0.5)
+    plate_regex: str = r"^[A-Z0-9]{5,8}$"
+    cooldown_seconds: float = Field(default=15.0, ge=0.0)
+    mqtt_prefix: str = "perimeter/lpr"
+    ha_discovery_prefix: str = "homeassistant"
+
+
 class CameraAudioConfig(BaseModel):
     enabled: bool = False
     always_on: bool = False
@@ -125,6 +144,9 @@ class CameraConfig(BaseModel):
     arrival_context_source: bool = False
     exterior_light_entity: str | None = None
     ptz_preset_alert: str | None = None
+    lpr_vlm_stream: str | None = None
+    detect_width: int = Field(default=0, ge=0)
+    detect_height: int = Field(default=0, ge=0)
     audio: CameraAudioConfig = Field(default_factory=CameraAudioConfig)
 
 
@@ -137,6 +159,7 @@ class PerimeterConfig(BaseModel):
     voice_agent: VoiceAgentConfig = Field(default_factory=VoiceAgentConfig)
     stt: SttConfig = Field(default_factory=SttConfig)
     audio_sentinel: AudioSentinelConfig = Field(default_factory=AudioSentinelConfig)
+    lpr_vlm: LprVlmConfig = Field(default_factory=LprVlmConfig)
     cameras: dict[str, CameraConfig] = Field(default_factory=dict)
 
     def zone_toggle_key(

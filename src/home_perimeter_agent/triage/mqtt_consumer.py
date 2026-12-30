@@ -136,10 +136,38 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
 
     plate_raw = data.get("recognized_license_plate")
     license_plate: str | None = None
+    license_plate_score: float | None = None
     if isinstance(plate_raw, list) and plate_raw:
         license_plate = str(plate_raw[0]).strip() or None
+        if len(plate_raw) >= 2 and plate_raw[1] is not None:
+            try:
+                parsed_score = float(plate_raw[1])
+                if math.isfinite(parsed_score):
+                    license_plate_score = parsed_score
+            except (TypeError, ValueError):
+                license_plate_score = None
     elif isinstance(plate_raw, str) and plate_raw.strip():
         license_plate = plate_raw.strip()
+
+    if license_plate_score is None:
+        raw_score = data.get("recognized_license_plate_score")
+        if raw_score is not None:
+            try:
+                parsed_score = float(raw_score)
+                if math.isfinite(parsed_score):
+                    license_plate_score = parsed_score
+            except (TypeError, ValueError):
+                license_plate_score = None
+
+    box_raw = data.get("box")
+    box: tuple[float, float, float, float] | None = None
+    if isinstance(box_raw, (list, tuple)) and len(box_raw) == 4:
+        try:
+            coords = tuple(float(v) for v in box_raw)
+            if all(math.isfinite(c) for c in coords):
+                box = (coords[0], coords[1], coords[2], coords[3])
+        except (TypeError, ValueError):
+            box = None
 
     return PersonEvent(
         event_id=event_id,
@@ -150,6 +178,8 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
         dwell_seconds=dwell_seconds,
         recognized_face=recognized_face,
         license_plate=license_plate,
+        license_plate_score=license_plate_score,
+        box=box,
     )
 
 

@@ -210,6 +210,8 @@ class PersonEvent:
     dwell_seconds: float = 0.0
     recognized_face: str | None = None
     license_plate: str | None = None
+    license_plate_score: float | None = None
+    box: tuple[float, float, float, float] | None = None
 
 
 @dataclass(frozen=True)

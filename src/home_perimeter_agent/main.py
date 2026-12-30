@@ -22,6 +22,7 @@ from .audio_sentinel.stt_client import GraniteSttClient
 from .audio_sentinel.vad import try_create_silero_vad_gate
 from .ha_client import HomeAssistantClient
 from .settings import (
+    CameraConfig,
     PerimeterConfig,
     PerimeterTemplatesConfig,
     Settings,
@@ -29,6 +30,7 @@ from .settings import (
     load_templates_config,
 )
 from .triage.context_sync import ContextSync
+from .triage.lpr_vlm import LprMqttPublisher, LprVlmClient
 from .triage.mqtt_consumer import FrigateMqttConsumer
 from .triage.notifier import PerimeterNotifier
 from .triage.policy import (
@@ -88,6 +90,7 @@ class AgentMetrics:
     reviews_received: int = 0
     events_received: int = 0
     audio_anomalies: int = 0
+    lpr_vlm_rescued: int = 0
     actions_executed: int = 0
     actions_suppressed: int = 0
     errors: int = 0
@@ -109,6 +112,9 @@ class AgentMetrics:
             "# HELP perimeter_audio_anomalies_total Total verified audio anomaly alerts.",
             "# TYPE perimeter_audio_anomalies_total counter",
             f"perimeter_audio_anomalies_total {self.audio_anomalies}",
+            "# HELP perimeter_lpr_vlm_rescued_total Total license plates rescued via VLM second-pass.",
+            "# TYPE perimeter_lpr_vlm_rescued_total counter",
+            f"perimeter_lpr_vlm_rescued_total {self.lpr_vlm_rescued}",
             "# HELP perimeter_actions_executed_total Total policy actions executed.",
             "# TYPE perimeter_actions_executed_total counter",
             f"perimeter_actions_executed_total {self.actions_executed}",
@@ -137,6 +143,8 @@ class PerimeterSupervisor:
         self.metrics = AgentMetrics()
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
+        self._lpr_tasks: set[asyncio.Task[Any]] = set()
+        self._lpr_last_run: dict[str, float] = {}
         self._session_lock = asyncio.Lock()
         self._action_dedupe = BoundedTtlDedupe()
         self._active_session_id: str | None = None
@@ -179,6 +187,15 @@ class PerimeterSupervisor:
             min_words=cfg.stt.min_words,
             doorbell_busy_check=self.voice_client.is_duplex_active,
         )
+        self.lpr_vlm_client = LprVlmClient(
+            cfg.lpr_vlm,
+            doorbell_busy_check=self.voice_client.is_duplex_active,
+        )
+        self.lpr_publisher = LprMqttPublisher(
+            self.mqtt.publish,
+            mqtt_prefix=cfg.lpr_vlm.mqtt_prefix,
+            discovery_prefix=cfg.lpr_vlm.ha_discovery_prefix,
+        )
         self.audio_workers: list[CameraAudioStreamWorker] = []
 
     def snapshot(self) -> HouseSnapshot:
@@ -193,6 +210,8 @@ class PerimeterSupervisor:
         for cam_id, cam_cfg in self.cfg.cameras.items():
             if cam_cfg.audio.enabled:
                 self.audio_publisher.publish_discovery(cam_id, cam_cfg.display_name)
+            if self.cfg.lpr_vlm.enabled and cam_cfg.lpr_vlm_stream:
+                self.lpr_publisher.publish_discovery(cam_id, cam_cfg.display_name)
 
     async def _reconcile_active_session(self) -> None:
         """Reconcile cached local session state against home-voice-agent GET /v1/zones."""
@@ -243,6 +262,13 @@ class PerimeterSupervisor:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._tasks.clear()
+        for task in list(self._lpr_tasks):
+            task.cancel()
+        for task in list(self._lpr_tasks):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._lpr_tasks.clear()
+        await self.lpr_vlm_client.aclose()
         await self.stt_client.aclose()
         await self.voice_client.aclose()
         await self.ha_client.aclose()
@@ -288,8 +314,75 @@ class PerimeterSupervisor:
             return
         await self._execute_actions(decision.actions)
 
+    def _maybe_schedule_lpr_vlm(self, event: PersonEvent) -> None:
+        if not self.cfg.lpr_vlm.enabled:
+            return
+        if event.event_type not in {"new", "update"}:
+            return
+        if event.label.strip().lower() not in {"car", "license_plate"}:
+            return
+        cam = self.cfg.cameras.get(event.camera)
+        if cam is None or not cam.lpr_vlm_stream:
+            return
+        if (
+            event.license_plate
+            and (
+                event.license_plate_score is None
+                or event.license_plate_score >= self.cfg.lpr_vlm.min_frigate_score
+            )
+        ):
+            return
+        now = time.monotonic()
+        last_ts = self._lpr_last_run.get(event.camera, 0.0)
+        if last_ts > 0.0 and (now - last_ts) < self.cfg.lpr_vlm.cooldown_seconds:
+            return
+        if self._action_dedupe.seen_or_mark(("lpr_vlm", event.event_id)):
+            return
+        self._lpr_last_run[event.camera] = now
+        task = asyncio.create_task(self._run_lpr_vlm_second_pass(event, cam))
+        self._lpr_tasks.add(task)
+        task.add_done_callback(self._lpr_tasks.discard)
+
+    async def _run_lpr_vlm_second_pass(self, event: PersonEvent, cam: CameraConfig) -> None:
+        stream = cam.lpr_vlm_stream
+        if not stream:
+            return
+        try:
+            result = await self.lpr_vlm_client.read_plate(
+                camera=event.camera,
+                event_id=event.event_id,
+                stream=stream,
+                box=event.box,
+                detect_width=cam.detect_width,
+                detect_height=cam.detect_height,
+            )
+        except Exception:
+            self.metrics.errors += 1
+            LOGGER.warning("[lpr-vlm:%s] second-pass request failed", event.camera, exc_info=True)
+            return
+        if result is None:
+            return
+        self.metrics.lpr_vlm_rescued += 1
+        self.lpr_publisher.publish_plate(result)
+        if (
+            cam.arrival_context_source
+            and self.ha_client.hydrated
+            and self.snapshot().toggles.can_garage_voice()
+        ):
+            note = f"{event.label.strip().lower()} entered driveway ({cam.display_name}) plate={result.plate}"
+            self._last_arrival_context = note
+            try:
+                await self.context_sync.push_driveway_arrival(
+                    note,
+                    ttl_seconds=self.cfg.voice_agent.context_arrival_ttl_seconds,
+                )
+            except Exception:
+                self.metrics.errors += 1
+                LOGGER.warning("Failed pushing VLM-rescued plate context", exc_info=True)
+
     async def _on_person_event(self, event: PersonEvent) -> None:
         self.metrics.events_received += 1
+        self._maybe_schedule_lpr_vlm(event)
         async with self._session_lock:
             if event.event_type != "end" and self._active_session_id is not None:
                 await self._reconcile_active_session()

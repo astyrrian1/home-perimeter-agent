@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+from pathlib import Path
+
+import av
+import httpx
+import numpy as np
+import pytest
+
+from home_perimeter_agent.main import PerimeterSupervisor, create_app
+from home_perimeter_agent.settings import (
+    CameraConfig,
+    LprVlmConfig,
+    Settings,
+    load_perimeter_config,
+)
+from home_perimeter_agent.triage.lpr_vlm import (
+    LprMqttPublisher,
+    LprVlmClient,
+    LprVlmResult,
+    crop_frame_for_lpr,
+    parse_vlm_plate_response,
+)
+from home_perimeter_agent.triage.mqtt_consumer import parse_event_payload
+from home_perimeter_agent.triage.policy import PersonEvent
+from home_perimeter_agent.voice_agent_client import VoiceAgentClient
+
+EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "config" / "perimeter.example.yaml"
+
+
+def _make_jpeg(width: int, height: int) -> bytes:
+    arr = np.zeros((height, width, 3), dtype=np.uint8)
+    arr[:, :, 0] = 60
+    arr[:, :, 1] = 120
+    arr[:, :, 2] = 180
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mjpeg") as container:
+        stream = container.add_stream("mjpeg", rate=1)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuvj420p"
+        frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+        for pkt in stream.encode(frame):
+            container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+    return buf.getvalue()
+
+
+def _jpeg_size(jpeg_bytes: bytes) -> tuple[int, int]:
+    with av.open(io.BytesIO(jpeg_bytes)) as container:
+        frame = next(container.decode(video=0))
+        return frame.width, frame.height
+
+
+def test_parse_event_payload_extracts_plate_score_and_box() -> None:
+    payload = json.dumps(
+        {
+            "type": "update",
+            "after": {
+                "id": "evt-car-1",
+                "camera": "driveway_side",
+                "label": "car",
+                "current_zones": ["driveway_approach"],
+                "recognized_license_plate": ["ABC1234", 0.72],
+                "box": [100, 200, 900, 700],
+            },
+        }
+    )
+    ev = parse_event_payload(payload)
+    assert ev is not None
+    assert ev.license_plate == "ABC1234"
+    assert ev.license_plate_score == pytest.approx(0.72)
+    assert ev.box == (100.0, 200.0, 900.0, 700.0)
+
+    # Fallback recognized_license_plate_score field + string plate
+    payload_str = json.dumps(
+        {
+            "type": "new",
+            "after": {
+                "id": "evt-car-2",
+                "camera": "driveway_side",
+                "label": "car",
+                "recognized_license_plate": "XYZ-9876",
+                "recognized_license_plate_score": 0.91,
+                "box": [0.1, 0.2, 0.8, 0.9],
+            },
+        }
+    )
+    ev2 = parse_event_payload(payload_str)
+    assert ev2 is not None
+    assert ev2.license_plate == "XYZ-9876"
+    assert ev2.license_plate_score == pytest.approx(0.91)
+    assert ev2.box == (0.1, 0.2, 0.8, 0.9)
+
+
+@pytest.mark.parametrize(
+    ("box", "detect_w", "detect_h"),
+    [
+        ((0.2, 0.3, 0.7, 0.8), 1920, 1080),  # normalized box
+        ((200, 150, 1400, 900), 1920, 1080),  # pixel box scaled to 4K
+        (None, 1920, 1080),  # fallback center-lower band
+        ((-50, -50, 9999, 9999), 1920, 1080),  # out-of-bounds clamped
+    ],
+)
+def test_crop_frame_for_lpr_always_within_max_bounds(
+    box: tuple[float, float, float, float] | None, detect_w: int, detect_h: int
+) -> None:
+    src = _make_jpeg(1280, 720)
+    cropped, (out_w, out_h) = crop_frame_for_lpr(
+        src,
+        box=box,
+        detect_width=detect_w,
+        detect_height=detect_h,
+        max_width=512,
+        max_height=256,
+        padding_ratio=0.15,
+    )
+    w, h = _jpeg_size(cropped)
+    assert (w, h) == (out_w, out_h)
+    assert 16 <= w <= 512
+    assert 16 <= h <= 256
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ('{"plate": "ABC1234", "confidence": 0.92}', ("ABC1234", 0.92)),
+        ('```json\n{"plate": "ab-c 1234", "confidence": 0.81}\n```', ("ABC1234", 0.81)),
+        ('{"plate": null, "confidence": 0.0}', None),
+        ('{"plate": "ABC1234", "confidence": 0.45}', None),  # below min_confidence
+        ('{"plate": "4X4", "confidence": 0.99}', None),  # fails regex
+        ("not json at all", None),
+    ],
+)
+def test_parse_vlm_plate_response(
+    content: str, expected: tuple[str, float] | None
+) -> None:
+    assert (
+        parse_vlm_plate_response(
+            content,
+            plate_regex=r"^[A-Z0-9]{5,8}$",
+            min_confidence=0.70,
+        )
+        == expected
+    )
+
+
+async def test_lpr_vlm_client_reads_plate_and_redacts_info_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[str] = []
+    src_jpg = _make_jpeg(640, 360)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=src_jpg)
+        body = json.loads(request.content.decode())
+        assert body["reasoning_effort"] == "none"
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        assert body["max_tokens"] == 32
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"plate": "KLM8421", "confidence": 0.88}'
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg = LprVlmConfig(
+        enabled=True,
+        base_url="http://127.0.0.1:13324",
+        go2rtc_base_url="http://192.0.2.20:1984",
+    )
+    client = LprVlmClient(cfg, transport=httpx.MockTransport(handler))
+    with caplog.at_level(logging.INFO, logger="home_perimeter_agent.triage.lpr_vlm"):
+        result = await client.read_plate(
+            camera="driveway_side",
+            event_id="evt-1",
+            stream="driveway_side",
+            box=(0.1, 0.2, 0.9, 0.8),
+            detect_width=1920,
+            detect_height=1080,
+        )
+    assert result is not None
+    assert result.plate == "KLM8421"
+    assert result.confidence == pytest.approx(0.88)
+    assert calls == ["GET /api/frame.jpeg", "POST /v1/chat/completions"]
+    logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "KLM8421" not in logs
+    assert "plate_present=True" in logs
+    await client.aclose()
+
+
+async def test_lpr_vlm_client_yields_when_disabled_or_doorbell_busy() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, content=b"")
+
+    async def busy_true() -> bool:
+        return True
+
+    disabled_client = LprVlmClient(
+        LprVlmConfig(enabled=False, go2rtc_base_url="http://192.0.2.20:1984"),
+        transport=httpx.MockTransport(handler),
+    )
+    assert (
+        await disabled_client.read_plate(
+            camera="cam", event_id="e1", stream="cam", box=None
+        )
+        is None
+    )
+
+    busy_client = LprVlmClient(
+        LprVlmConfig(enabled=True, go2rtc_base_url="http://192.0.2.20:1984"),
+        doorbell_busy_check=busy_true,
+        transport=httpx.MockTransport(handler),
+    )
+    assert (
+        await busy_client.read_plate(
+            camera="cam", event_id="e1", stream="cam", box=None
+        )
+        is None
+    )
+    assert calls == []
+    await disabled_client.aclose()
+    await busy_client.aclose()
+
+
+def test_lpr_mqtt_publisher_discovery_and_state_payload() -> None:
+    published: list[tuple[str, str, bool, int]] = []
+
+    def pub(topic: str, payload: str, *, retain: bool = False, qos: int = 0) -> None:
+        published.append((topic, payload, retain, qos))
+
+    publisher = LprMqttPublisher(pub)
+    publisher.publish_discovery("driveway_side", "Side Driveway")
+    publisher.publish_plate(
+        LprVlmResult(
+            camera="driveway_side",
+            event_id="evt-7",
+            plate="ABC1234",
+            confidence=0.91,
+            latency_ms=285.5,
+            crop_size=(512, 256),
+            timestamp_iso="2026-12-30T22:00:00+00:00",
+        )
+    )
+    assert len(published) == 2
+    disc_topic, disc_body, disc_retain, disc_qos = published[0]
+    assert disc_topic == "homeassistant/sensor/home_perimeter_agent/driveway_side_lpr/config"
+    assert disc_retain is True
+    assert disc_qos == 1
+    disc = json.loads(disc_body)
+    assert disc["name"] == "Side Driveway VLM License Plate"
+    assert disc["state_topic"] == "perimeter/lpr/driveway_side"
+    assert disc["value_template"] == "{{ value_json.plate }}"
+
+    state_topic, state_body, state_retain, state_qos = published[1]
+    assert state_topic == "perimeter/lpr/driveway_side"
+    assert state_retain is False
+    assert state_qos == 1
+    state = json.loads(state_body)
+    assert state["plate"] == "ABC1234"
+    assert state["source"] == "vlm_4k"
+
+
+async def test_supervisor_schedules_vlm_second_pass_and_gates_context_push() -> None:
+    base_cfg = load_perimeter_config(EXAMPLE_CONFIG)
+    cam = base_cfg.cameras["driveway_side"].model_copy(
+        update={
+            "lpr_vlm_stream": "driveway_side",
+            "detect_width": 1920,
+            "detect_height": 1080,
+            "arrival_context_source": True,
+        }
+    )
+    cfg = base_cfg.model_copy(
+        update={
+            "lpr_vlm": LprVlmConfig(
+                enabled=True,
+                base_url="http://127.0.0.1:13324",
+                go2rtc_base_url="http://192.0.2.20:1984",
+                min_frigate_score=0.85,
+                cooldown_seconds=15.0,
+            ),
+            "cameras": {**base_cfg.cameras, "driveway_side": cam},
+        }
+    )
+
+    published: list[tuple[str, str]] = []
+    context_calls: list[dict[str, str]] = []
+    vlm_calls = 0
+    src_jpg = _make_jpeg(640, 360)
+
+    def vlm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vlm_calls
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=src_jpg)
+        vlm_calls += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"plate": "TEX9081", "confidence": 0.93}'}}]},
+        )
+
+    def voice_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/zones":
+            return httpx.Response(200, json={"active_session_id": None, "zones": []})
+        if request.url.path.startswith("/v1/context/"):
+            context_calls.append(json.loads(request.content.decode()))
+        return httpx.Response(200, json={"ok": True})
+
+    app = create_app(settings=Settings(_env_file=None), config=cfg)  # type: ignore[call-arg]
+    sup: PerimeterSupervisor = app.state.supervisor
+    old_voice = sup.voice_client
+    sup.voice_client = VoiceAgentClient(
+        "http://127.0.0.1:8189",
+        token="tok",
+        transport=httpx.MockTransport(voice_handler),
+    )
+    sup.context_sync._voice = sup.voice_client
+    sup.lpr_vlm_client = LprVlmClient(
+        cfg.lpr_vlm,
+        doorbell_busy_check=sup.voice_client.is_duplex_active,
+        transport=httpx.MockTransport(vlm_handler),
+    )
+    sup.lpr_publisher = LprMqttPublisher(
+        lambda t, p, **_kw: published.append((t, p)),
+        mqtt_prefix=cfg.lpr_vlm.mqtt_prefix,
+        discovery_prefix=cfg.lpr_vlm.ha_discovery_prefix,
+    )
+    await old_voice.aclose()
+
+    # High-confidence Frigate plate -> skipped
+    await sup._on_person_event(
+        PersonEvent(
+            event_id="evt-high",
+            camera="driveway_side",
+            event_type="new",
+            label="car",
+            zones=("driveway_approach",),
+            license_plate="GOOD123",
+            license_plate_score=0.95,
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert vlm_calls == 0
+
+    # Missing plate with garage_voice toggle OFF -> rescues MQTT plate, NO context push
+    sup.ha_client._hydrated = True
+    sup.ha_client.store.update(cfg.house.toggles.garage_voice_enabled, "off")
+    await sup._on_person_event(
+        PersonEvent(
+            event_id="evt-miss-1",
+            camera="driveway_side",
+            event_type="new",
+            label="car",
+            zones=("driveway_approach",),
+            box=(0.1, 0.2, 0.8, 0.9),
+        )
+    )
+    await asyncio.gather(*list(sup._lpr_tasks))
+    assert vlm_calls == 1
+    assert sup.metrics.lpr_vlm_rescued == 1
+    assert len(published) == 1
+    assert context_calls == []
+
+    # Missing plate with garage_voice toggle ON after cooldown reset -> pushes plate context
+    sup._lpr_last_run.clear()
+    sup.ha_client.store.update(cfg.house.toggles.garage_voice_enabled, "on")
+    await sup._on_person_event(
+        PersonEvent(
+            event_id="evt-miss-2",
+            camera="driveway_side",
+            event_type="new",
+            label="car",
+            zones=("driveway_approach",),
+            box=(0.1, 0.2, 0.8, 0.9),
+        )
+    )
+    await asyncio.gather(*list(sup._lpr_tasks))
+    assert vlm_calls == 2
+    assert sup.metrics.lpr_vlm_rescued == 2
+    assert any("plate=TEX9081" in c.get("note", "") for c in context_calls)
+
+    # Confirm CameraConfig accepts new fields cleanly
+    assert isinstance(cam, CameraConfig)
+    await sup.lpr_vlm_client.aclose()
+    await sup.voice_client.aclose()
+    await sup.stt_client.aclose()
+    await sup.ha_client.aclose()
