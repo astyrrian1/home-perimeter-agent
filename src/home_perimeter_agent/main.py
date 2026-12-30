@@ -189,6 +189,9 @@ class PerimeterSupervisor:
         )
         self.lpr_vlm_client = LprVlmClient(
             cfg.lpr_vlm,
+            ha_base_url=settings.ha_url,
+            ha_token=settings.ha_token.get_secret_value(),
+            frigate_proxy_base=cfg.notifications.frigate_proxy_base,
             doorbell_busy_check=self.voice_client.is_duplex_active,
         )
         self.lpr_publisher = LprMqttPublisher(
@@ -314,16 +317,36 @@ class PerimeterSupervisor:
             return
         await self._execute_actions(decision.actions)
 
+    def _box_area_ratio(self, event: PersonEvent, cam: CameraConfig) -> float | None:
+        if event.box is None:
+            return None
+        x1, y1, x2, y2 = event.box
+        bw = abs(x2 - x1)
+        bh = abs(y2 - y1)
+        if all(0.0 <= c <= 1.0 for c in (x1, y1, x2, y2)):
+            return bw * bh
+        if cam.detect_width > 0 and cam.detect_height > 0:
+            return (bw * bh) / float(cam.detect_width * cam.detect_height)
+        return None
+
     def _maybe_schedule_lpr_vlm(self, event: PersonEvent) -> None:
         if not self.cfg.lpr_vlm.enabled:
             return
-        if event.event_type not in {"new", "update"}:
+        if event.event_type not in {"update", "end"}:
             return
         if event.label.strip().lower() not in {"car", "license_plate"}:
             return
         cam = self.cfg.cameras.get(event.camera)
         if cam is None or not cam.lpr_vlm_stream:
             return
+        if cam.lpr_vlm_require_private_zones and cam.private_zones:
+            allowed = {z.lower() for z in cam.private_zones}
+            if not any(z.lower() in allowed for z in event.zones):
+                return
+        if self.cfg.lpr_vlm.min_car_area_ratio > 0.0:
+            area_ratio = self._box_area_ratio(event, cam)
+            if area_ratio is not None and area_ratio < self.cfg.lpr_vlm.min_car_area_ratio:
+                return
         if (
             event.license_plate
             and (

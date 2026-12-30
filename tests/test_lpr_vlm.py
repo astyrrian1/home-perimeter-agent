@@ -22,6 +22,7 @@ from home_perimeter_agent.triage.lpr_vlm import (
     LprMqttPublisher,
     LprVlmClient,
     LprVlmResult,
+    crop_car_snapshot_for_lpr,
     crop_frame_for_lpr,
     parse_vlm_plate_response,
 )
@@ -179,6 +180,7 @@ async def test_lpr_vlm_client_reads_plate_and_redacts_info_logs(
 
     cfg = LprVlmConfig(
         enabled=True,
+        snapshot_source="go2rtc",
         base_url="http://127.0.0.1:13324",
         go2rtc_base_url="http://192.0.2.20:1984",
     )
@@ -291,6 +293,7 @@ async def test_supervisor_schedules_vlm_second_pass_and_gates_context_push() -> 
         update={
             "lpr_vlm": LprVlmConfig(
                 enabled=True,
+                snapshot_source="go2rtc",
                 base_url="http://127.0.0.1:13324",
                 go2rtc_base_url="http://192.0.2.20:1984",
                 min_frigate_score=0.85,
@@ -365,7 +368,7 @@ async def test_supervisor_schedules_vlm_second_pass_and_gates_context_push() -> 
         PersonEvent(
             event_id="evt-miss-1",
             camera="driveway_side",
-            event_type="new",
+            event_type="update",
             label="car",
             zones=("driveway_approach",),
             box=(0.1, 0.2, 0.8, 0.9),
@@ -384,7 +387,7 @@ async def test_supervisor_schedules_vlm_second_pass_and_gates_context_push() -> 
         PersonEvent(
             event_id="evt-miss-2",
             camera="driveway_side",
-            event_type="new",
+            event_type="end",
             label="car",
             zones=("driveway_approach",),
             box=(0.1, 0.2, 0.8, 0.9),
@@ -397,6 +400,186 @@ async def test_supervisor_schedules_vlm_second_pass_and_gates_context_push() -> 
 
     # Confirm CameraConfig accepts new fields cleanly
     assert isinstance(cam, CameraConfig)
+    await sup.lpr_vlm_client.aclose()
+    await sup.voice_client.aclose()
+    await sup.stt_client.aclose()
+    await sup.ha_client.aclose()
+
+
+def test_crop_car_snapshot_crops_lower_bumper_band_without_upscaling() -> None:
+    large = _make_jpeg(1600, 1000)
+    cropped_large, (w1, h1) = crop_car_snapshot_for_lpr(
+        large, bumper_band_start_ratio=0.35, max_width=768, max_height=384
+    )
+    assert _jpeg_size(cropped_large) == (w1, h1)
+    assert 16 <= w1 <= 768
+    assert 16 <= h1 <= 384
+
+    small = _make_jpeg(320, 200)
+    cropped_small, (w2, h2) = crop_car_snapshot_for_lpr(
+        small, bumper_band_start_ratio=0.35, max_width=768, max_height=384
+    )
+    assert _jpeg_size(cropped_small) == (w2, h2)
+    assert w2 <= 320
+    assert h2 <= 130  # lower 65% of 200px
+
+
+async def test_lpr_vlm_prefers_ha_frigate_proxy_and_falls_back_to_go2rtc() -> None:
+    requests_seen: list[str] = []
+    snap_jpg = _make_jpeg(900, 600)
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(f"{request.method} {request.url.path}?{request.url.query.decode()}")
+        if request.url.path.endswith("/snapshot.jpg"):
+            assert request.headers.get("authorization") == "Bearer test-ha-token"
+            return httpx.Response(200, content=snap_jpg)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"plate": "XYT9128", "confidence": 0.94}'}}]},
+        )
+
+    cfg = LprVlmConfig(
+        enabled=True,
+        snapshot_source="ha_frigate_proxy",
+        base_url="http://127.0.0.1:13324",
+        go2rtc_base_url="http://192.0.2.20:1984",
+        crop_max_width=768,
+        crop_max_height=384,
+    )
+    client = LprVlmClient(
+        cfg,
+        ha_base_url="http://192.0.2.10:8123",
+        ha_token="test-ha-token",
+        transport=httpx.MockTransport(ok_handler),
+    )
+    res = await client.read_plate(
+        camera="street_round_room",
+        event_id="evt-proxy-1",
+        stream="street_round_room",
+        box=None,
+    )
+    assert res is not None
+    assert res.plate == "XYT9128"
+    assert res.source == "vlm_ha_snapshot"
+    assert requests_seen[0] == (
+        "GET /api/frigate/notifications/evt-proxy-1/snapshot.jpg?crop=1&quality=95"
+    )
+    await client.aclose()
+
+    # When HA proxy returns 404, gracefully fall back to go2rtc
+    fallback_seen: list[str] = []
+
+    def fallback_handler(request: httpx.Request) -> httpx.Response:
+        fallback_seen.append(request.url.path)
+        if request.url.path.endswith("/snapshot.jpg"):
+            return httpx.Response(404)
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"plate": "HYG2132", "confidence": 0.91}'}}]},
+        )
+
+    fb_client = LprVlmClient(
+        cfg,
+        ha_base_url="http://192.0.2.10:8123",
+        ha_token="test-ha-token",
+        transport=httpx.MockTransport(fallback_handler),
+    )
+    fb_res = await fb_client.read_plate(
+        camera="street_round_room",
+        event_id="evt-proxy-404",
+        stream="street_round_room",
+        box=(0.1, 0.2, 0.8, 0.9),
+    )
+    assert fb_res is not None
+    assert fb_res.plate == "HYG2132"
+    assert fb_res.source == "vlm_4k"
+    assert fallback_seen == [
+        "/api/frigate/notifications/evt-proxy-404/snapshot.jpg",
+        "/api/frame.jpeg",
+        "/v1/chat/completions",
+    ]
+    await fb_client.aclose()
+
+
+async def test_supervisor_filters_new_tiny_and_outside_private_zone_cars() -> None:
+    base_cfg = load_perimeter_config(EXAMPLE_CONFIG)
+    cam = base_cfg.cameras["driveway_side"].model_copy(
+        update={
+            "lpr_vlm_stream": "driveway_side",
+            "lpr_vlm_require_private_zones": True,
+            "private_zones": ["driveway_approach"],
+            "detect_width": 1920,
+            "detect_height": 1080,
+        }
+    )
+    cfg = base_cfg.model_copy(
+        update={
+            "lpr_vlm": LprVlmConfig(
+                enabled=True,
+                snapshot_source="ha_frigate_proxy",
+                min_car_area_ratio=0.02,
+            ),
+            "cameras": {**base_cfg.cameras, "driveway_side": cam},
+        }
+    )
+    vlm_calls = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal vlm_calls
+        vlm_calls += 1
+        return httpx.Response(200, content=_make_jpeg(400, 300))
+
+    app = create_app(
+        settings=Settings(_env_file=None, ha_url="http://192.0.2.10:8123", ha_token="tok"),  # type: ignore[call-arg]
+        config=cfg,
+    )
+    sup: PerimeterSupervisor = app.state.supervisor
+    sup.lpr_vlm_client = LprVlmClient(
+        cfg.lpr_vlm,
+        ha_base_url="http://192.0.2.10:8123",
+        ha_token="tok",
+        transport=httpx.MockTransport(handler),
+    )
+
+    # 1. 'new' event skipped (wait for update/end peak-score snapshot)
+    await sup._on_person_event(
+        PersonEvent(
+            event_id="evt-new",
+            camera="driveway_side",
+            event_type="new",
+            label="car",
+            zones=("driveway_approach",),
+            box=(0.1, 0.2, 0.7, 0.8),
+        )
+    )
+    # 2. Outside private_zones skipped when lpr_vlm_require_private_zones=True
+    await sup._on_person_event(
+        PersonEvent(
+            event_id="evt-street",
+            camera="driveway_side",
+            event_type="update",
+            label="car",
+            zones=(),
+            box=(0.1, 0.2, 0.7, 0.8),
+        )
+    )
+    # 3. Tiny distant car (< 2% of 1920x1080 = 41472 px^2) skipped
+    await sup._on_person_event(
+        PersonEvent(
+            event_id="evt-tiny",
+            camera="driveway_side",
+            event_type="update",
+            label="car",
+            zones=("driveway_approach",),
+            box=(100.0, 100.0, 200.0, 200.0),  # 10,000 px^2 = 0.48%
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert len(sup._lpr_tasks) == 0
+    assert vlm_calls == 0
+
     await sup.lpr_vlm_client.aclose()
     await sup.voice_client.aclose()
     await sup.stt_client.aclose()

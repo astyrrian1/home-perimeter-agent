@@ -41,6 +41,48 @@ def _even_at_least(value: int, minimum: int = 16) -> int:
     return rounded if rounded % 2 == 0 else rounded - 1
 
 
+def _encode_mjpeg_crop(crop: Any, *, max_width: int, max_height: int) -> tuple[bytes, tuple[int, int]]:
+    crop_h, crop_w, _ = crop.shape
+    scale = min(1.0, max_width / float(crop_w), max_height / float(crop_h))
+    out_w = min(max_width, _even_at_least(round(crop_w * scale)))
+    out_h = min(max_height, _even_at_least(round(crop_h * scale)))
+
+    vf = av.VideoFrame.from_ndarray(crop, format="rgb24").reformat(width=out_w, height=out_h)
+    out_buf = io.BytesIO()
+    with av.open(out_buf, mode="w", format="mjpeg") as out:
+        stream = out.add_stream("mjpeg", rate=1)
+        assert isinstance(stream, VideoStream)
+        stream.width = out_w
+        stream.height = out_h
+        stream.pix_fmt = "yuvj420p"
+        for pkt in stream.encode(vf):
+            out.mux(pkt)
+        for pkt in stream.encode():
+            out.mux(pkt)
+    return out_buf.getvalue(), (out_w, out_h)
+
+
+def crop_car_snapshot_for_lpr(
+    jpeg_bytes: bytes,
+    *,
+    bumper_band_start_ratio: float = 0.35,
+    max_width: int = 768,
+    max_height: int = 384,
+) -> tuple[bytes, tuple[int, int]]:
+    """Crop the lower bumper/plate band of an already-cropped Frigate car snapshot."""
+    with av.open(io.BytesIO(jpeg_bytes)) as container:
+        assert isinstance(container, InputContainer)
+        frame = next(container.decode(video=0))
+        arr = frame.to_ndarray(format="rgb24")
+
+    src_h, src_w, _ = arr.shape
+    start_y = max(0, min(src_h - 16, round(src_h * bumper_band_start_ratio)))
+    crop = arr[start_y:src_h, 0:src_w, :]
+    if crop.shape[0] < 16 or crop.shape[1] < 16:
+        crop = arr
+    return _encode_mjpeg_crop(crop, max_width=max_width, max_height=max_height)
+
+
 def crop_frame_for_lpr(
     jpeg_bytes: bytes,
     *,
@@ -91,24 +133,7 @@ def crop_frame_for_lpr(
         cx1, cy1, cx2, cy2 = 0, 0, src_w, src_h
 
     crop = arr[cy1:cy2, cx1:cx2, :]
-    crop_h, crop_w, _ = crop.shape
-    scale = min(1.0, max_width / float(crop_w), max_height / float(crop_h))
-    out_w = min(max_width, _even_at_least(round(crop_w * scale)))
-    out_h = min(max_height, _even_at_least(round(crop_h * scale)))
-
-    vf = av.VideoFrame.from_ndarray(crop, format="rgb24").reformat(width=out_w, height=out_h)
-    out_buf = io.BytesIO()
-    with av.open(out_buf, mode="w", format="mjpeg") as out:
-        stream = out.add_stream("mjpeg", rate=1)
-        assert isinstance(stream, VideoStream)
-        stream.width = out_w
-        stream.height = out_h
-        stream.pix_fmt = "yuvj420p"
-        for pkt in stream.encode(vf):
-            out.mux(pkt)
-        for pkt in stream.encode():
-            out.mux(pkt)
-    return out_buf.getvalue(), (out_w, out_h)
+    return _encode_mjpeg_crop(crop, max_width=max_width, max_height=max_height)
 
 
 def parse_vlm_plate_response(
@@ -153,10 +178,16 @@ class LprVlmClient:
         self,
         cfg: LprVlmConfig,
         *,
+        ha_base_url: str = "",
+        ha_token: str = "",
+        frigate_proxy_base: str = "/api/frigate/notifications",
         doorbell_busy_check: DoorbellBusyFn | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._cfg = cfg
+        self._ha_base_url = ha_base_url.rstrip("/")
+        self._ha_token = ha_token.strip()
+        self._frigate_proxy_base = frigate_proxy_base.rstrip("/")
         self._doorbell_busy = doorbell_busy_check
         self._semaphore = asyncio.Semaphore(1)
         self._client = httpx.AsyncClient(
@@ -167,29 +198,53 @@ class LprVlmClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def read_plate(
+    async def _fetch_cropped_image(
         self,
         *,
         camera: str,
         event_id: str,
         stream: str,
         box: tuple[float, float, float, float] | None,
-        detect_width: int = 0,
-        detect_height: int = 0,
-    ) -> LprVlmResult | None:
-        if not self._cfg.enabled or not self._cfg.go2rtc_base_url or not stream:
-            return None
-        if self._doorbell_busy is not None:
+        detect_width: int,
+        detect_height: int,
+    ) -> tuple[bytes, tuple[int, int], str] | None:
+        if (
+            self._cfg.snapshot_source == "ha_frigate_proxy"
+            and self._ha_base_url
+            and self._ha_token
+            and event_id
+        ):
+            snap_url = (
+                f"{self._ha_base_url}{self._frigate_proxy_base}/{event_id}/snapshot.jpg"
+            )
             try:
-                if await self._doorbell_busy():
-                    LOGGER.debug("[lpr-vlm:%s] skipped (doorbell duplex active)", camera)
-                    return None
+                resp = await self._client.get(
+                    snap_url,
+                    params={"crop": 1, "quality": 95},
+                    headers={"Authorization": f"Bearer {self._ha_token}"},
+                )
+                if resp.status_code == 200 and resp.content:
+                    cropped_jpg, crop_size = await asyncio.to_thread(
+                        crop_car_snapshot_for_lpr,
+                        resp.content,
+                        bumper_band_start_ratio=self._cfg.bumper_band_start_ratio,
+                        max_width=self._cfg.crop_max_width,
+                        max_height=self._cfg.crop_max_height,
+                    )
+                    return cropped_jpg, crop_size, "vlm_ha_snapshot"
+                LOGGER.debug(
+                    "[lpr-vlm:%s] HA Frigate snapshot returned status=%d; falling back if configured",
+                    camera,
+                    resp.status_code,
+                )
             except Exception:
-                LOGGER.debug("[lpr-vlm:%s] doorbell check failed; skipping", camera, exc_info=True)
-                return None
+                LOGGER.debug(
+                    "[lpr-vlm:%s] HA Frigate snapshot fetch failed; falling back if configured",
+                    camera,
+                    exc_info=True,
+                )
 
-        async with self._semaphore:
-            t0 = time.perf_counter()
+        if self._cfg.go2rtc_base_url and stream:
             frame_url = f"{self._cfg.go2rtc_base_url.rstrip('/')}/api/frame.jpeg"
             frame_resp = await self._client.get(frame_url, params={"src": stream})
             frame_resp.raise_for_status()
@@ -203,6 +258,52 @@ class LprVlmClient:
                 max_height=self._cfg.crop_max_height,
                 padding_ratio=self._cfg.crop_padding_ratio,
             )
+            return cropped_jpg, crop_size, "vlm_4k"
+        return None
+
+    async def read_plate(
+        self,
+        *,
+        camera: str,
+        event_id: str,
+        stream: str,
+        box: tuple[float, float, float, float] | None,
+        detect_width: int = 0,
+        detect_height: int = 0,
+    ) -> LprVlmResult | None:
+        if not self._cfg.enabled:
+            return None
+        has_ha_proxy = bool(
+            self._cfg.snapshot_source == "ha_frigate_proxy"
+            and self._ha_base_url
+            and self._ha_token
+            and event_id
+        )
+        has_go2rtc = bool(self._cfg.go2rtc_base_url and stream)
+        if not (has_ha_proxy or has_go2rtc):
+            return None
+        if self._doorbell_busy is not None:
+            try:
+                if await self._doorbell_busy():
+                    LOGGER.debug("[lpr-vlm:%s] skipped (doorbell duplex active)", camera)
+                    return None
+            except Exception:
+                LOGGER.debug("[lpr-vlm:%s] doorbell check failed; skipping", camera, exc_info=True)
+                return None
+
+        async with self._semaphore:
+            t0 = time.perf_counter()
+            fetched = await self._fetch_cropped_image(
+                camera=camera,
+                event_id=event_id,
+                stream=stream,
+                box=box,
+                detect_width=detect_width,
+                detect_height=detect_height,
+            )
+            if fetched is None:
+                return None
+            cropped_jpg, crop_size, source = fetched
             b64 = base64.b64encode(cropped_jpg).decode("ascii")
             payload = {
                 "model": self._cfg.model_id,
@@ -249,8 +350,9 @@ class LprVlmClient:
         )
         if parsed is None:
             LOGGER.info(
-                "[lpr-vlm:%s] completed (latency_ms=%.1f, crop=%dx%d, plate_present=False)",
+                "[lpr-vlm:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=False)",
                 camera,
+                source,
                 latency_ms,
                 crop_size[0],
                 crop_size[1],
@@ -259,8 +361,9 @@ class LprVlmClient:
 
         plate, confidence = parsed
         LOGGER.info(
-            "[lpr-vlm:%s] completed (latency_ms=%.1f, crop=%dx%d, plate_present=True, confidence=%.2f)",
+            "[lpr-vlm:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=True, confidence=%.2f)",
             camera,
+            source,
             latency_ms,
             crop_size[0],
             crop_size[1],
@@ -274,6 +377,7 @@ class LprVlmClient:
             latency_ms=latency_ms,
             crop_size=crop_size,
             timestamp_iso=datetime.now(UTC).isoformat(),
+            source=source,
         )
 
 
