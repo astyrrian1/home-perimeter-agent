@@ -194,6 +194,7 @@ class FrigateMqttConsumer:
         username: str = "",
         password: str = "",
         client_id: str = "home-perimeter-agent",
+        topic_prefix: str = "frigate",
         on_review: ReviewCallback | None = None,
         on_event: PersonCallback | None = None,
         on_connect: ConnectCallback | None = None,
@@ -203,6 +204,9 @@ class FrigateMqttConsumer:
         self._username = username
         self._password = password
         self._client_id = client_id
+        self._topic_prefix = topic_prefix.strip().rstrip("/") or "frigate"
+        self._reviews_topic = f"{self._topic_prefix}/reviews"
+        self._events_topic = f"{self._topic_prefix}/events"
         self._on_review = on_review
         self._on_event = on_event
         self._on_connect = on_connect
@@ -255,10 +259,13 @@ class FrigateMqttConsumer:
     ) -> None:
         self._connected = reason_code == 0
         if self._connected:
-            client.subscribe("frigate/reviews")
-            client.subscribe("frigate/events")
+            client.subscribe(self._reviews_topic)
+            client.subscribe(self._events_topic)
             LOGGER.info(
-                "Connected to MQTT %s:%d and subscribed to Frigate topics", self._host, self._port
+                "Connected to MQTT %s:%d and subscribed to %s topics",
+                self._host,
+                self._port,
+                self._topic_prefix,
             )
             if self._on_connect is not None:
                 try:
@@ -282,12 +289,12 @@ class FrigateMqttConsumer:
         if self._loop is None:
             return
         topic = msg.topic
-        if topic == "frigate/reviews" and self._on_review is not None:
+        if topic == self._reviews_topic and self._on_review is not None:
             review = parse_review_payload(msg.payload)
             if review is not None:
                 fut = asyncio.run_coroutine_threadsafe(self._on_review(review), self._loop)
                 fut.add_done_callback(_log_future_exception)
-        elif topic == "frigate/events" and self._on_event is not None:
+        elif topic == self._events_topic and self._on_event is not None:
             event = parse_event_payload(msg.payload)
             if event is not None:
                 fut = asyncio.run_coroutine_threadsafe(self._on_event(event), self._loop)

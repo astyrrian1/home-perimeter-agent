@@ -65,7 +65,30 @@ class HouseEntitiesConfig(BaseModel):
         return result
 
 
+class StateConfig(BaseModel):
+    """State mirror backend configuration (Home Assistant WS or standalone static/HTTP)."""
+
+    backend: Literal["auto", "home_assistant", "static"] = "auto"
+    defaults: dict[str, str] = Field(default_factory=dict)
+
+
+class EventSourceConfig(BaseModel):
+    """Object/review event ingestion backend configuration."""
+
+    backend: Literal["auto", "frigate_mqtt", "webhook"] = "auto"
+    mqtt_topic_prefix: str = "frigate"
+
+
+class LightingConfig(BaseModel):
+    """Exterior lighting action sink configuration."""
+
+    backend: Literal["auto", "home_assistant", "webhook", "log"] = "auto"
+    webhook_url: str = ""
+
+
 class NotificationsConfig(BaseModel):
+    backend: Literal["auto", "home_assistant", "webhook", "log"] = "auto"
+    webhook_url: str = ""
     mobile_service: str = "notify.mobile_app_resident"
     signal_service: str | None = "notify.secondary_alert"
     frigate_proxy_base: str = "/api/frigate/notifications"
@@ -74,7 +97,9 @@ class NotificationsConfig(BaseModel):
 
 
 class VoiceAgentConfig(BaseModel):
+    backend: Literal["voice_agent", "webhook", "none"] = "voice_agent"
     base_url: str = "http://127.0.0.1:8189"
+    webhook_url: str = ""
     timeout_seconds: float = Field(default=10.0, gt=0.0)
     zones_cache_seconds: float = Field(default=1.0, ge=0.0)
     context_arrival_ttl_seconds: float = Field(default=90.0, gt=0.0)
@@ -110,7 +135,8 @@ class LprVlmConfig(BaseModel):
     """Fail-closed configuration for optional high-res VLM license plate second-pass."""
 
     enabled: bool = False
-    snapshot_source: Literal["ha_frigate_proxy", "go2rtc"] = "ha_frigate_proxy"
+    snapshot_source: Literal["direct_url", "ha_frigate_proxy", "go2rtc"] = "ha_frigate_proxy"
+    snapshot_url_template: str = ""
     base_url: str = "http://127.0.0.1:13324"
     model_id: str = "Qwen/Qwen3.5-4B"
     timeout_seconds: float = Field(default=12.0, gt=0.0)
@@ -131,23 +157,42 @@ class LprVlmConfig(BaseModel):
 class CameraAudioConfig(BaseModel):
     enabled: bool = False
     always_on: bool = False
+    stream_url: str | None = None
     rtsp_url: str | None = None
     snapshot_url: str | None = None
+
+    @model_validator(mode="after")
+    def _sync_stream_url_aliases(self) -> CameraAudioConfig:
+        if self.stream_url and not self.rtsp_url:
+            self.rtsp_url = self.stream_url
+        elif self.rtsp_url and not self.stream_url:
+            self.stream_url = self.rtsp_url
+        return self
+
+    @property
+    def effective_stream_url(self) -> str:
+        return (self.stream_url or self.rtsp_url or "").strip()
 
 
 class CameraConfig(BaseModel):
     display_name: str
+    triage_enabled: bool = True
     voice_zone: str | None = None
+    announce_toggle: Literal["garage_voice_enabled", "front_yard_announce_enabled"] | None = None
     has_speaker: bool = False
     duplex_allowed: bool = False
+    stop_on_garage_door_open: bool | None = None
     spillover_zone: str | None = None
     spillover_on_night_or_armed: bool = False
     min_dwell_seconds: float = Field(default=3.0, ge=0.0)
+    min_deterrence_dwell_seconds: float = Field(default=0.0, ge=0.0)
     private_zones: list[str] = Field(default_factory=list)
+    allow_whole_frame: bool = False
     arrival_context_source: bool = False
     exterior_light_entity: str | None = None
     ptz_preset_alert: str | None = None
     lpr_vlm_stream: str | None = None
+    lpr_vlm_snapshot_url: str | None = None
     lpr_vlm_require_private_zones: bool = False
     detect_width: int = Field(default=0, ge=0)
     detect_height: int = Field(default=0, ge=0)
@@ -157,8 +202,11 @@ class CameraConfig(BaseModel):
 class PerimeterConfig(BaseModel):
     """Typed schema loaded from perimeter.yaml."""
 
+    state: StateConfig = Field(default_factory=StateConfig)
+    event_source: EventSourceConfig = Field(default_factory=EventSourceConfig)
     house: HouseEntitiesConfig = Field(default_factory=HouseEntitiesConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    lighting: LightingConfig = Field(default_factory=LightingConfig)
     delivery_labels: list[str] = Field(default_factory=lambda: ["amazon", "ups", "fedex", "usps"])
     voice_agent: VoiceAgentConfig = Field(default_factory=VoiceAgentConfig)
     stt: SttConfig = Field(default_factory=SttConfig)
@@ -173,9 +221,26 @@ class PerimeterConfig(BaseModel):
         "front_yard_announce_enabled",
     ]:
         """Map a voice zone ID to its controlling opt-in toggle."""
+        for cam in self.cameras.values():
+            if cam.voice_zone == zone_id and cam.announce_toggle is not None:
+                return cam.announce_toggle
         if zone_id == "garage":
             return "garage_voice_enabled"
         return "front_yard_announce_enabled"
+
+    def duplex_voice_zones(self) -> frozenset[str]:
+        """Return voice zone IDs that should stop when the garage door opens."""
+        zones = frozenset(
+            cam.voice_zone
+            for cam in self.cameras.values()
+            if cam.duplex_allowed
+            and cam.voice_zone
+            and (
+                cam.stop_on_garage_door_open is True
+                or (cam.stop_on_garage_door_open is None and cam.voice_zone == "garage")
+            )
+        )
+        return zones if zones else frozenset({"garage"})
 
 
 class PerimeterTemplatesConfig(BaseModel):
@@ -224,6 +289,10 @@ class Settings(BaseSettings):
     mqtt_client_id: str = "home-perimeter-agent"
 
     event_api_token: SecretStr = SecretStr("")
+    notification_webhook_token: SecretStr = SecretStr("")
+    lighting_webhook_token: SecretStr = SecretStr("")
+    voice_webhook_token: SecretStr = SecretStr("")
+    snapshot_auth_token: SecretStr = SecretStr("")
 
     @field_validator("overlay_dir", mode="before")
     @classmethod

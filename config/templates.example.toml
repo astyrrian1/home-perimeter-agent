@@ -1,0 +1,7 @@
+# Optional text & directive overrides loaded from $PERIMETER_OVERLAY_DIR/templates.toml.
+# Omit any key to inherit the safe generic default built into home-perimeter-agent.
+
+delivery_greeting = "Thank you for the {carrier} delivery. Please leave the package by the door."
+night_deterrence_directive = "Calmly and firmly warn the person near {display} that cameras are recording and the owners have been notified."
+critical_deterrence_directive = "Issue a firm deterrence warning at {display}: leave the property immediately, cameras are recording, and owners are alerted."
+audio_alert_title_prefix = "Audio Alert"

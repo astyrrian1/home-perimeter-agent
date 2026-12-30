@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 
+from ..adapters.protocols import VoiceBackend
 from ..settings import PerimeterConfig
-from ..voice_agent_client import VoiceAgentClient
 from .policy import HouseSnapshot
 
 LOGGER = logging.getLogger(__name__)
@@ -12,7 +12,7 @@ LOGGER = logging.getLogger(__name__)
 class ContextSync:
     """Synchronizes house_state and driveway_arrival notes to home-voice-agent."""
 
-    def __init__(self, voice_client: VoiceAgentClient, cfg: PerimeterConfig) -> None:
+    def __init__(self, voice_client: VoiceBackend, cfg: PerimeterConfig) -> None:
         self._voice = voice_client
         self._cfg = cfg
         self._last_house_note: str | None = None

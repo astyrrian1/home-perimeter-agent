@@ -32,7 +32,7 @@ async def test_voice_agent_openapi_contract_and_auth() -> None:
                 json={
                     "ok": True,
                     "announce_id": "ann-1",
-                    "zone_id": "front_yard_side",
+                    "zone_id": "front_yard",
                     "spoken_text": "Cameras are recording.",
                     "detail": "announced",
                 },
@@ -87,7 +87,7 @@ async def test_voice_agent_openapi_contract_and_auth() -> None:
     assert sess_resp.active_session_id == "sess/42"
 
     ann_resp = await client.announce(
-        zone_id="front_yard_side",
+        zone_id="front_yard",
         mode="styled",
         directive="Warn visitor cameras are recording",
         tone="firm",
@@ -130,7 +130,7 @@ async def test_voice_agent_openapi_contract_and_auth() -> None:
     assert captured[2][0] == "POST"
     assert captured[2][1] == "/v1/events/announce"
     assert captured[2][3] == {
-        "zone_id": "front_yard_side",
+        "zone_id": "front_yard",
         "mode": "styled",
         "text": "",
         "directive": "Warn visitor cameras are recording",

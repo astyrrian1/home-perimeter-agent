@@ -202,6 +202,10 @@ class HomeAssistantClient:
             except Exception:
                 LOGGER.exception("HA state-change callback failed for %s", entity_id)
 
+    async def run_loop(self, stop_event: asyncio.Event) -> None:
+        """StateBackend protocol alias for :meth:`run_ws_loop`."""
+        await self.run_ws_loop(stop_event)
+
     async def run_ws_loop(self, stop_event: asyncio.Event) -> None:
         """Maintain persistent HA WebSocket connection with exponential backoff."""
         if not self._ws_url or not self._token:

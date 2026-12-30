@@ -149,6 +149,7 @@ def test_templates_override_policy_and_supervisor(tmp_path: Path) -> None:
         event_type="new",
         label="person",
         zones=("driveway",),
+        dwell_seconds=2.0,
     )
     night_dec = evaluate_person_event(night_person, night_snap, cfg, templates=tpl)
     night_ann = [a for a in night_dec.actions if isinstance(a, AnnounceAction)]

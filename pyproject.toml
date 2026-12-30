@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "home-perimeter-agent"
 version = "0.1.0"
-description = "Standalone exterior perimeter triage & audio-anomaly sidecar decoupled from home-voice-agent."
+description = "Standalone, loosely-coupled exterior perimeter triage, audio-anomaly, and VLM LPR sidecar with pluggable backends."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

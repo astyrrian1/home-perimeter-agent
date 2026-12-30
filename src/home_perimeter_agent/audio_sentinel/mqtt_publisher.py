@@ -18,10 +18,12 @@ class AudioMqttPublisher:
         *,
         mqtt_prefix: str = "perimeter/audio",
         discovery_prefix: str = "homeassistant",
+        model_id: str = "OpenAI-compatible STT",
     ) -> None:
         self._publish = publish_fn
-        self._mqtt_prefix = mqtt_prefix.rstrip("/")
-        self._discovery_prefix = discovery_prefix.rstrip("/")
+        self._mqtt_prefix = mqtt_prefix.strip().rstrip("/")
+        self._discovery_prefix = discovery_prefix.strip().rstrip("/")
+        self._model_id = model_id.strip() or "OpenAI-compatible STT"
 
     def state_topic(self, camera: str) -> str:
         return f"{self._mqtt_prefix}/{camera}"
@@ -30,6 +32,8 @@ class AudioMqttPublisher:
         return f"{self._discovery_prefix}/sensor/home_perimeter_agent/{camera}_audio/config"
 
     def publish_discovery(self, camera: str, display_name: str) -> None:
+        if not self._discovery_prefix:
+            return
         topic = self.discovery_topic(camera)
         payload = {
             "name": f"{display_name} Audio Transcript",
@@ -42,7 +46,7 @@ class AudioMqttPublisher:
                 "identifiers": [f"home_perimeter_agent_{camera}"],
                 "name": f"Perimeter Audio ({display_name})",
                 "manufacturer": "home-perimeter-agent",
-                "model": "Silero VAD v5 + Granite Speech",
+                "model": f"Silero VAD v5 + {self._model_id}",
             },
         }
         self._publish(topic, json.dumps(payload), retain=True, qos=1)

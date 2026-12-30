@@ -2,20 +2,35 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
+import math
 import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
+from .adapters import (
+    ActionSink,
+    CompositeActionSink,
+    HomeAssistantActionSink,
+    LogActionSink,
+    NullVoiceBackend,
+    StateBackend,
+    StaticStateBackend,
+    VoiceBackend,
+    WebhookActionSink,
+    WebhookVoiceBackend,
+)
 from .audio_sentinel.mqtt_publisher import AudioMqttPublisher
 from .audio_sentinel.stream_worker import CameraAudioStreamWorker
 from .audio_sentinel.stt_client import GraniteSttClient
@@ -58,6 +73,47 @@ _DEFAULT_DEDUPE_TTL_SECONDS = 300.0
 _MAX_DEDUPE_ENTRIES = 1024
 
 
+class DetectionPushRequest(BaseModel):
+    event_id: str = Field(min_length=1, max_length=256)
+    camera: str = Field(min_length=1, max_length=128)
+    event_type: Literal["new", "update", "end"] = "new"
+    label: str = Field(default="person", min_length=1, max_length=64)
+    zones: list[str] = Field(default_factory=list, max_length=64)
+    dwell_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    recognized_face: str | None = Field(default=None, max_length=128)
+    license_plate: str | None = Field(default=None, max_length=32)
+    license_plate_score: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    box: tuple[float, float, float, float] | None = None
+
+    @field_validator("box")
+    @classmethod
+    def _validate_finite_box(
+        cls, value: tuple[float, float, float, float] | None
+    ) -> tuple[float, float, float, float] | None:
+        if value is not None and not all(math.isfinite(coord) for coord in value):
+            raise ValueError("box coordinates must be finite numbers")
+        return value
+
+
+class ReviewPushRequest(BaseModel):
+    review_id: str = Field(min_length=1, max_length=256)
+    camera: str = Field(min_length=1, max_length=128)
+    event_type: Literal["new", "update", "end"] = "new"
+    threat_level: int = Field(default=0, ge=0, le=10)
+    title: str = Field(default="", max_length=256)
+    short_summary: str = Field(default="", max_length=1024)
+    scene: str = Field(default="", max_length=2048)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    zones: list[str] = Field(default_factory=list, max_length=64)
+    objects: list[str] = Field(default_factory=list, max_length=64)
+    event_id: str = Field(default="", max_length=256)
+    severity: str = Field(default="alert", max_length=64)
+
+
+class StatePushRequest(BaseModel):
+    states: dict[str, str | None] = Field(default_factory=dict)
+
+
 class BoundedTtlDedupe:
     """Bounded TTL cache preventing repeated review/event action re-triggers."""
 
@@ -95,18 +151,21 @@ class AgentMetrics:
     actions_suppressed: int = 0
     errors: int = 0
 
-    def render_prometheus(self, *, ha_connected: bool, mqtt_connected: bool) -> str:
+    def render_prometheus(self, *, state_connected: bool, mqtt_connected: bool) -> str:
         lines = [
-            "# HELP perimeter_ha_connected Home Assistant WebSocket connection state.",
+            "# HELP perimeter_ha_connected State backend connection status (legacy alias).",
             "# TYPE perimeter_ha_connected gauge",
-            f"perimeter_ha_connected {1 if ha_connected else 0}",
+            f"perimeter_ha_connected {1 if state_connected else 0}",
+            "# HELP perimeter_state_connected State backend connection status.",
+            "# TYPE perimeter_state_connected gauge",
+            f"perimeter_state_connected {1 if state_connected else 0}",
             "# HELP perimeter_mqtt_connected MQTT broker connection state.",
             "# TYPE perimeter_mqtt_connected gauge",
             f"perimeter_mqtt_connected {1 if mqtt_connected else 0}",
-            "# HELP perimeter_reviews_received_total Total Frigate review messages received.",
+            "# HELP perimeter_reviews_received_total Total review messages received.",
             "# TYPE perimeter_reviews_received_total counter",
             f"perimeter_reviews_received_total {self.reviews_received}",
-            "# HELP perimeter_events_received_total Total Frigate object events received.",
+            "# HELP perimeter_events_received_total Total object detection events received.",
             "# TYPE perimeter_events_received_total counter",
             f"perimeter_events_received_total {self.events_received}",
             "# HELP perimeter_audio_anomalies_total Total verified audio anomaly alerts.",
@@ -128,8 +187,105 @@ class AgentMetrics:
         return "\n".join(lines) + "\n"
 
 
+def _resolve_backend_names(settings: Settings, cfg: PerimeterConfig) -> dict[str, str]:
+    state_backend = cfg.state.backend
+    if state_backend == "auto":
+        state_backend = "home_assistant"
+
+    event_backend = cfg.event_source.backend
+    if event_backend == "auto":
+        event_backend = "frigate_mqtt"
+
+    notify_backend = cfg.notifications.backend
+    if notify_backend == "auto":
+        if cfg.notifications.webhook_url:
+            notify_backend = "webhook"
+        elif state_backend == "home_assistant":
+            notify_backend = "home_assistant"
+        else:
+            notify_backend = "log"
+
+    lighting_backend = cfg.lighting.backend
+    if lighting_backend == "auto":
+        if cfg.lighting.webhook_url:
+            lighting_backend = "webhook"
+        elif state_backend == "home_assistant":
+            lighting_backend = "home_assistant"
+        else:
+            lighting_backend = "log"
+
+    voice_backend = cfg.voice_agent.backend
+    if voice_backend == "voice_agent" and not cfg.voice_agent.base_url.strip():
+        voice_backend = "none"
+
+    del settings
+    return {
+        "state_backend": state_backend,
+        "event_source_backend": event_backend,
+        "notifications_backend": notify_backend,
+        "lighting_backend": lighting_backend,
+        "voice_backend": voice_backend,
+    }
+
+
+def _build_voice_backend(settings: Settings, cfg: PerimeterConfig, kind: str) -> VoiceBackend:
+    if kind == "none":
+        return NullVoiceBackend()
+    if kind == "webhook":
+        return WebhookVoiceBackend(
+            cfg.voice_agent.webhook_url,
+            token=settings.voice_webhook_token.get_secret_value(),
+            timeout_seconds=cfg.voice_agent.timeout_seconds,
+        )
+    return VoiceAgentClient(
+        cfg.voice_agent.base_url,
+        token=settings.event_api_token.get_secret_value(),
+        timeout_seconds=cfg.voice_agent.timeout_seconds,
+        zones_cache_seconds=cfg.voice_agent.zones_cache_seconds,
+    )
+
+
+def _build_action_sink(
+    settings: Settings,
+    cfg: PerimeterConfig,
+    ha_client: HomeAssistantClient,
+    notifier: PerimeterNotifier,
+    *,
+    notify_kind: str,
+    lighting_kind: str,
+) -> ActionSink:
+    ha_sink = HomeAssistantActionSink(ha_client, notifier)
+    if notify_kind == "home_assistant" and lighting_kind == "home_assistant":
+        return ha_sink
+    if notify_kind == "webhook" and lighting_kind == "webhook":
+        return WebhookActionSink(
+            notify_webhook_url=cfg.notifications.webhook_url,
+            notify_token=settings.notification_webhook_token.get_secret_value(),
+            lighting_webhook_url=cfg.lighting.webhook_url,
+            lighting_token=settings.lighting_webhook_token.get_secret_value(),
+            dedupe_window_seconds=cfg.notifications.dedupe_window_seconds,
+        )
+    if notify_kind == "log" and lighting_kind == "log":
+        return LogActionSink(dedupe_window_seconds=cfg.notifications.dedupe_window_seconds)
+
+    def _pick(kind: str) -> ActionSink:
+        if kind == "home_assistant":
+            return ha_sink
+        if kind == "webhook":
+            return WebhookActionSink(
+                notify_webhook_url=cfg.notifications.webhook_url,
+                notify_token=settings.notification_webhook_token.get_secret_value(),
+                lighting_webhook_url=cfg.lighting.webhook_url,
+                lighting_token=settings.lighting_webhook_token.get_secret_value(),
+                dedupe_window_seconds=cfg.notifications.dedupe_window_seconds,
+            )
+        return LogActionSink(dedupe_window_seconds=cfg.notifications.dedupe_window_seconds)
+
+    return CompositeActionSink(notify_sink=_pick(notify_kind), lighting_sink=_pick(lighting_kind))
+
+
 class PerimeterSupervisor:
-    """Coordinates HA WS mirror, MQTT triage, audio sentinel workers, and actions."""
+    """Coordinates pluggable state, event ingestion, audio sentinel, VLM LPR, and action sinks."""
 
     def __init__(
         self,
@@ -140,6 +296,7 @@ class PerimeterSupervisor:
         self.settings = settings
         self.cfg = cfg
         self.templates = templates or PerimeterTemplatesConfig()
+        self.backends = _resolve_backend_names(settings, cfg)
         self.metrics = AgentMetrics()
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
@@ -151,11 +308,8 @@ class PerimeterSupervisor:
         self._active_voice_zone: str | None = None
         self._last_arrival_context: str = ""
 
-        self.voice_client = VoiceAgentClient(
-            cfg.voice_agent.base_url,
-            token=settings.event_api_token.get_secret_value(),
-            timeout_seconds=cfg.voice_agent.timeout_seconds,
-            zones_cache_seconds=cfg.voice_agent.zones_cache_seconds,
+        self.voice_client: VoiceBackend = _build_voice_backend(
+            settings, cfg, self.backends["voice_backend"]
         )
         self.context_sync = ContextSync(self.voice_client, cfg)
         self.ha_client = HomeAssistantClient(
@@ -164,13 +318,33 @@ class PerimeterSupervisor:
             watched_entities=cfg.house.watched_entities(),
             on_state_change=self._on_ha_state_change,
         )
+        self.static_state: StaticStateBackend | None = None
+        if self.backends["state_backend"] == "static":
+            self.static_state = StaticStateBackend(
+                cfg.house,
+                defaults=cfg.state.defaults,
+                on_state_change=self._on_ha_state_change,
+            )
+            self.state_backend: StateBackend = self.static_state
+        else:
+            self.state_backend = self.ha_client
+
         self.notifier = PerimeterNotifier(self.ha_client, cfg.notifications)
+        self.action_sink: ActionSink = _build_action_sink(
+            settings,
+            cfg,
+            self.ha_client,
+            self.notifier,
+            notify_kind=self.backends["notifications_backend"],
+            lighting_kind=self.backends["lighting_backend"],
+        )
         self.mqtt = FrigateMqttConsumer(
             host=settings.mqtt_host,
             port=settings.mqtt_port,
             username=settings.mqtt_username,
             password=settings.mqtt_password.get_secret_value(),
             client_id=settings.mqtt_client_id,
+            topic_prefix=cfg.event_source.mqtt_topic_prefix,
             on_review=self._on_review,
             on_event=self._on_person_event,
             on_connect=self._on_mqtt_connect,
@@ -179,6 +353,7 @@ class PerimeterSupervisor:
             self.mqtt.publish,
             mqtt_prefix=cfg.audio_sentinel.mqtt_prefix,
             discovery_prefix=cfg.audio_sentinel.ha_discovery_prefix,
+            model_id=cfg.stt.model_id,
         )
         self.stt_client = GraniteSttClient(
             cfg.stt.base_url,
@@ -191,6 +366,7 @@ class PerimeterSupervisor:
             cfg.lpr_vlm,
             ha_base_url=settings.ha_url,
             ha_token=settings.ha_token.get_secret_value(),
+            snapshot_auth_token=settings.snapshot_auth_token.get_secret_value(),
             frigate_proxy_base=cfg.notifications.frigate_proxy_base,
             doorbell_busy_check=self.voice_client.is_duplex_active,
         )
@@ -198,30 +374,33 @@ class PerimeterSupervisor:
             self.mqtt.publish,
             mqtt_prefix=cfg.lpr_vlm.mqtt_prefix,
             discovery_prefix=cfg.lpr_vlm.ha_discovery_prefix,
+            model_id=cfg.lpr_vlm.model_id,
         )
         self.audio_workers: list[CameraAudioStreamWorker] = []
 
     def snapshot(self) -> HouseSnapshot:
-        return HouseSnapshot.from_store(self.ha_client.store, self.cfg)
+        return HouseSnapshot.from_store(self.state_backend.store, self.cfg)
 
     def is_audio_enabled(self) -> bool:
-        """Fail-closed check: requires HA hydration AND audio sentinel opt-in toggle ON."""
-        return self.ha_client.hydrated and self.snapshot().toggles.can_audio_sentinel()
+        """Fail-closed check: requires hydrated state backend AND audio sentinel toggle ON."""
+        return self.state_backend.hydrated and self.snapshot().toggles.can_audio_sentinel()
 
     def _on_mqtt_connect(self) -> None:
-        """Publish HA MQTT Discovery after initial connect and on every broker reconnect."""
+        """Publish MQTT Discovery (if configured) after initial connect and reconnect."""
         for cam_id, cam_cfg in self.cfg.cameras.items():
             if cam_cfg.audio.enabled:
                 self.audio_publisher.publish_discovery(cam_id, cam_cfg.display_name)
-            if self.cfg.lpr_vlm.enabled and cam_cfg.lpr_vlm_stream:
+            if self.cfg.lpr_vlm.enabled and (
+                cam_cfg.lpr_vlm_stream or cam_cfg.lpr_vlm_snapshot_url
+            ):
                 self.lpr_publisher.publish_discovery(cam_id, cam_cfg.display_name)
 
     async def _reconcile_active_session(self) -> None:
-        """Reconcile cached local session state against home-voice-agent GET /v1/zones."""
+        """Reconcile cached local session state against the configured voice backend."""
         try:
             zones = await self.voice_client.get_zones(use_cache=False)
         except Exception:
-            LOGGER.debug("Unable to reconcile active session with /v1/zones", exc_info=True)
+            LOGGER.debug("Unable to reconcile active session with voice backend", exc_info=True)
             return
         if not zones.active_session_id or (
             self._active_session_id is not None
@@ -233,8 +412,9 @@ class PerimeterSupervisor:
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self._stop_event.clear()
-        self.mqtt.start(loop)
-        self._tasks.append(asyncio.create_task(self.ha_client.run_ws_loop(self._stop_event)))
+        if self.backends["event_source_backend"] != "webhook":
+            self.mqtt.start(loop)
+        self._tasks.append(asyncio.create_task(self.state_backend.run_loop(self._stop_event)))
 
         for cam_id, cam_cfg in self.cfg.cameras.items():
             if not cam_cfg.audio.enabled:
@@ -274,7 +454,10 @@ class PerimeterSupervisor:
         await self.lpr_vlm_client.aclose()
         await self.stt_client.aclose()
         await self.voice_client.aclose()
+        await self.action_sink.aclose()
         await self.ha_client.aclose()
+        if self.state_backend is not self.ha_client:
+            await self.state_backend.aclose()
 
     async def _on_ha_state_change(
         self,
@@ -287,7 +470,7 @@ class PerimeterSupervisor:
             await self.context_sync.sync_house_state(snap)
         except Exception:
             self.metrics.errors += 1
-            LOGGER.debug("Failed syncing house_state to home-voice-agent", exc_info=True)
+            LOGGER.debug("Failed syncing house_state to voice backend", exc_info=True)
 
         if entity_id == self.cfg.house.garage_door_entity or (
             self._active_session_id is not None and snap.is_garage_door_open
@@ -302,6 +485,7 @@ class PerimeterSupervisor:
                     door_state,
                     active_session_id=self._active_session_id,
                     active_voice_zone=self._active_voice_zone,
+                    garage_zones=self.cfg.duplex_voice_zones(),
                 )
                 await self._execute_actions_locked(decision.actions)
 
@@ -337,7 +521,10 @@ class PerimeterSupervisor:
         if event.label.strip().lower() not in {"car", "license_plate"}:
             return
         cam = self.cfg.cameras.get(event.camera)
-        if cam is None or not cam.lpr_vlm_stream:
+        if cam is None:
+            return
+        has_source = bool(cam.lpr_vlm_stream or cam.lpr_vlm_snapshot_url)
+        if not has_source:
             return
         if cam.lpr_vlm_require_private_zones and cam.private_zones:
             allowed = {z.lower() for z in cam.private_zones}
@@ -347,12 +534,9 @@ class PerimeterSupervisor:
             area_ratio = self._box_area_ratio(event, cam)
             if area_ratio is not None and area_ratio < self.cfg.lpr_vlm.min_car_area_ratio:
                 return
-        if (
-            event.license_plate
-            and (
-                event.license_plate_score is None
-                or event.license_plate_score >= self.cfg.lpr_vlm.min_frigate_score
-            )
+        if event.license_plate and (
+            event.license_plate_score is None
+            or event.license_plate_score >= self.cfg.lpr_vlm.min_frigate_score
         ):
             return
         now = time.monotonic()
@@ -367,14 +551,13 @@ class PerimeterSupervisor:
         task.add_done_callback(self._lpr_tasks.discard)
 
     async def _run_lpr_vlm_second_pass(self, event: PersonEvent, cam: CameraConfig) -> None:
-        stream = cam.lpr_vlm_stream
-        if not stream:
-            return
+        stream = cam.lpr_vlm_stream or ""
         try:
             result = await self.lpr_vlm_client.read_plate(
                 camera=event.camera,
                 event_id=event.event_id,
                 stream=stream,
+                snapshot_url=cam.lpr_vlm_snapshot_url,
                 box=event.box,
                 detect_width=cam.detect_width,
                 detect_height=cam.detect_height,
@@ -389,7 +572,7 @@ class PerimeterSupervisor:
         self.lpr_publisher.publish_plate(result)
         if (
             cam.arrival_context_source
-            and self.ha_client.hydrated
+            and self.state_backend.hydrated
             and self.snapshot().toggles.can_garage_voice()
         ):
             note = f"{event.label.strip().lower()} entered driveway ({cam.display_name}) plate={result.plate}"
@@ -449,7 +632,7 @@ class PerimeterSupervisor:
         if await self.voice_client.is_duplex_active():
             self.metrics.actions_suppressed += 1
             return
-        # Revalidate opt-in toggle after awaiting /v1/zones before publishing or executing.
+        # Revalidate opt-in toggle after awaiting voice backend before publishing or executing.
         if not self.is_audio_enabled():
             self.metrics.actions_suppressed += 1
             return
@@ -463,11 +646,10 @@ class PerimeterSupervisor:
         await self._execute_actions(decision.actions)
 
     def _is_action_permitted(self, action: PolicyAction) -> bool:
-        """Revalidate HA hydration and controlling opt-in toggles right before each write."""
-        # Stopping an already-active voice session is a safety teardown and is always allowed.
+        """Revalidate state hydration and controlling opt-in toggles right before each write."""
         if isinstance(action, StopVoiceSessionAction):
             return True
-        if not self.ha_client.hydrated:
+        if not self.state_backend.hydrated:
             return False
         snap = self.snapshot()
         if isinstance(action, SetContextAction):
@@ -488,7 +670,6 @@ class PerimeterSupervisor:
             if action.required_toggle is not None:
                 return snap.toggles.is_toggle_enabled(action.required_toggle)
             return True
-        # Exhaustive final branch: LightAction
         if not snap.toggles.can_control_lights():
             return False
         if action.required_toggle is not None:
@@ -506,7 +687,7 @@ class PerimeterSupervisor:
                 LOGGER.debug(
                     "Suppressed perimeter action %s at execution time (hydrated=%s)",
                     type(action).__name__,
-                    self.ha_client.hydrated,
+                    self.state_backend.hydrated,
                 )
                 continue
             try:
@@ -544,16 +725,9 @@ class PerimeterSupervisor:
                         event_id=action.event_id,
                     )
                 elif isinstance(action, NotifyAction):
-                    await self.notifier.dispatch(action)
+                    await self.action_sink.notify(action)
                 elif isinstance(action, LightAction):
-                    if action.entity_ids or action.area_id:
-                        await self.ha_client.turn_on_lights(
-                            entity_ids=list(action.entity_ids) if action.entity_ids else None,
-                            area_id=action.area_id,
-                            brightness_pct=action.brightness_pct,
-                        )
-                    if action.warm_leds_switch:
-                        await self.ha_client.turn_on_switch(action.warm_leds_switch)
+                    await self.action_sink.trigger_lights(action)
                 self.metrics.actions_executed += 1
             except Exception:
                 self.metrics.errors += 1
@@ -562,6 +736,18 @@ class PerimeterSupervisor:
 
 def _redact_secret(value: str) -> str:
     return "***REDACTED***" if value else ""
+
+
+def _require_bearer_auth(expected_token: str, authorization: str | None) -> None:
+    """Fail-closed Bearer authentication for HTTP push endpoints."""
+    expected = expected_token.strip()
+    if not expected:
+        raise HTTPException(status_code=401, detail="EVENT_API_TOKEN is not configured")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+    provided = authorization.removeprefix("Bearer ").strip()
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Invalid bearer token")
 
 
 def run_config_check(settings: Settings | None = None) -> int:
@@ -573,6 +759,7 @@ def run_config_check(settings: Settings | None = None) -> int:
         perimeter_cfg = load_perimeter_config(cfg_settings.perimeter_config_path)
         templates_path = cfg_settings.resolved_templates_path()
         templates_cfg = load_templates_config(templates_path)
+        backends = _resolve_backend_names(cfg_settings, perimeter_cfg)
     except Exception as exc:
         err_msg = str(exc)
         if cfg_settings is not None:
@@ -580,6 +767,10 @@ def run_config_check(settings: Settings | None = None) -> int:
                 cfg_settings.ha_token.get_secret_value(),
                 cfg_settings.mqtt_password.get_secret_value(),
                 cfg_settings.event_api_token.get_secret_value(),
+                cfg_settings.notification_webhook_token.get_secret_value(),
+                cfg_settings.lighting_webhook_token.get_secret_value(),
+                cfg_settings.voice_webhook_token.get_secret_value(),
+                cfg_settings.snapshot_auth_token.get_secret_value(),
             ):
                 if secret:
                     err_msg = err_msg.replace(secret, "***REDACTED***")
@@ -594,6 +785,7 @@ def run_config_check(settings: Settings | None = None) -> int:
         "overlay_dir": str(cfg_settings.overlay_dir) if cfg_settings.overlay_dir else None,
         "perimeter_config_path": str(cfg_settings.perimeter_config_path),
         "templates_path": str(templates_path) if templates_path else None,
+        **backends,
         "ha_url": cfg_settings.ha_url,
         "ha_token": _redact_secret(cfg_settings.ha_token.get_secret_value()),
         "mqtt_host": cfg_settings.mqtt_host,
@@ -601,6 +793,14 @@ def run_config_check(settings: Settings | None = None) -> int:
         "mqtt_username": cfg_settings.mqtt_username,
         "mqtt_password": _redact_secret(cfg_settings.mqtt_password.get_secret_value()),
         "event_api_token": _redact_secret(cfg_settings.event_api_token.get_secret_value()),
+        "notification_webhook_token": _redact_secret(
+            cfg_settings.notification_webhook_token.get_secret_value()
+        ),
+        "lighting_webhook_token": _redact_secret(
+            cfg_settings.lighting_webhook_token.get_secret_value()
+        ),
+        "voice_webhook_token": _redact_secret(cfg_settings.voice_webhook_token.get_secret_value()),
+        "snapshot_auth_token": _redact_secret(cfg_settings.snapshot_auth_token.get_secret_value()),
         "cameras": sorted(perimeter_cfg.cameras.keys()),
         "watched_entities_count": len(perimeter_cfg.house.watched_entities()),
         "templates_loaded": templates_path is not None,
@@ -650,15 +850,23 @@ def create_app(
 
     @app.get("/readyz")
     async def readyz() -> JSONResponse:
-        ha_ok = (
-            supervisor.ha_client.connected and supervisor.ha_client.hydrated
-        ) or not cfg_settings.ha_url
-        mqtt_ok = supervisor.mqtt.connected or not cfg_settings.mqtt_host
-        ready = ha_ok and mqtt_ok
+        if supervisor.backends["state_backend"] == "static":
+            state_ok = supervisor.state_backend.connected and supervisor.state_backend.hydrated
+        else:
+            state_ok = (
+                supervisor.state_backend.connected and supervisor.state_backend.hydrated
+            ) or not cfg_settings.ha_url
+        if supervisor.backends["event_source_backend"] == "webhook":
+            mqtt_ok = True
+        else:
+            mqtt_ok = supervisor.mqtt.connected or not cfg_settings.mqtt_host
+        ready = state_ok and mqtt_ok
         payload = {
             "ok": ready,
-            "ha_connected": supervisor.ha_client.connected,
-            "ha_hydrated": supervisor.ha_client.hydrated,
+            "state_backend": supervisor.backends["state_backend"],
+            "event_source_backend": supervisor.backends["event_source_backend"],
+            "ha_connected": supervisor.state_backend.connected,
+            "ha_hydrated": supervisor.state_backend.hydrated,
             "mqtt_connected": supervisor.mqtt.connected,
             "audio_workers": len(supervisor.audio_workers),
         }
@@ -667,10 +875,72 @@ def create_app(
     @app.get("/metrics", response_class=PlainTextResponse)
     async def metrics() -> PlainTextResponse:
         body = supervisor.metrics.render_prometheus(
-            ha_connected=supervisor.ha_client.connected,
+            state_connected=supervisor.state_backend.connected,
             mqtt_connected=supervisor.mqtt.connected,
         )
         return PlainTextResponse(body, media_type="text/plain; version=0.0.4")
+
+    @app.post("/v1/events/detection")
+    async def push_detection_event(
+        req: DetectionPushRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer_auth(cfg_settings.event_api_token.get_secret_value(), authorization)
+        event = PersonEvent(
+            event_id=req.event_id,
+            camera=req.camera,
+            event_type=req.event_type,
+            label=req.label,
+            zones=tuple(req.zones),
+            dwell_seconds=req.dwell_seconds,
+            recognized_face=req.recognized_face,
+            license_plate=req.license_plate,
+            license_plate_score=req.license_plate_score,
+            box=req.box,
+        )
+        await supervisor._on_person_event(event)
+        return {"ok": True, "event_id": req.event_id}
+
+    @app.post("/v1/events/review")
+    async def push_review_event(
+        req: ReviewPushRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer_auth(cfg_settings.event_api_token.get_secret_value(), authorization)
+        review = ReviewEvent(
+            review_id=req.review_id,
+            camera=req.camera,
+            event_type=req.event_type,
+            threat_level=req.threat_level,
+            title=req.title,
+            short_summary=req.short_summary,
+            scene=req.scene,
+            confidence=req.confidence,
+            zones=tuple(req.zones),
+            objects=tuple(req.objects),
+            event_id=req.event_id,
+            severity=req.severity,
+        )
+        await supervisor._on_review(review)
+        return {"ok": True, "review_id": req.review_id}
+
+    @app.post("/v1/state")
+    async def push_state_update(
+        req: StatePushRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer_auth(cfg_settings.event_api_token.get_secret_value(), authorization)
+        if supervisor.static_state is None:
+            raise HTTPException(
+                status_code=409,
+                detail="POST /v1/state requires state.backend='static'",
+            )
+        changed = await supervisor.static_state.set_states(req.states)
+        return {
+            "ok": True,
+            "changed": changed,
+            "context": supervisor.snapshot().format_context_note(),
+        }
 
     return app
 

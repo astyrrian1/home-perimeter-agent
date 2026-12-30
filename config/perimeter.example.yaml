@@ -1,5 +1,14 @@
-# Example perimeter configuration for home-perimeter-agent.
-# Copy to config/perimeter.yaml (gitignored) and replace RFC 5737 placeholder addresses.
+# Example perimeter configuration for home-perimeter-agent (Home Assistant + Frigate MQTT).
+# Copy to config/perimeter.yaml (gitignored) or $PERIMETER_OVERLAY_DIR/perimeter.yaml.
+# For a completely standalone setup without HA/Frigate/go2rtc, see perimeter.standalone.example.yaml.
+# RFC 5737 placeholder addresses are used below.
+
+state:
+  backend: auto  # auto | home_assistant | static
+
+event_source:
+  backend: auto  # auto | frigate_mqtt | webhook
+  mqtt_topic_prefix: frigate
 
 house:
   alarm_entity: alarm_control_panel.home_alarm
@@ -24,12 +33,16 @@ house:
     audio_sentinel_enabled: input_boolean.perimeter_audio_sentinel_enabled
 
 notifications:
+  backend: auto  # auto | home_assistant | webhook | log
   mobile_service: notify.mobile_app_resident
   signal_service: notify.secondary_alert
   frigate_proxy_base: /api/frigate/notifications
   dedupe_window_seconds: 120
   include_package_l0_cameras:
     - front_doorbell
+
+lighting:
+  backend: auto  # auto | home_assistant | webhook | log
 
 delivery_labels:
   - amazon
@@ -38,6 +51,7 @@ delivery_labels:
   - usps
 
 voice_agent:
+  backend: voice_agent  # voice_agent | webhook | none
   base_url: http://127.0.0.1:8189
   zones_cache_seconds: 1.0
   context_arrival_ttl_seconds: 90
@@ -56,7 +70,23 @@ audio_sentinel:
   max_clip_ms: 8000
   pre_roll_ms: 300
   mqtt_prefix: perimeter/audio
-  ha_discovery_prefix: homeassistant
+  ha_discovery_prefix: homeassistant  # Set to "" to disable HA MQTT Discovery
+
+# Optional second-pass VLM license plate OCR (disabled by default).
+lpr_vlm:
+  enabled: false
+  snapshot_source: ha_frigate_proxy  # direct_url | ha_frigate_proxy | go2rtc
+  snapshot_url_template: ""
+  base_url: http://127.0.0.1:13324
+  model_id: Qwen/Qwen3.5-4B
+  go2rtc_base_url: http://198.51.100.10:1984
+  min_frigate_score: 0.85
+  min_vlm_confidence: 0.70
+  crop_max_width: 768
+  crop_max_height: 384
+  bumper_band_start_ratio: 0.35
+  min_car_area_ratio: 0.015
+  cooldown_seconds: 15.0
 
 cameras:
   front_doorbell:
@@ -64,6 +94,7 @@ cameras:
     voice_zone: front_door
     has_speaker: true
     duplex_allowed: false  # Managed directly by home-voice-agent button/person flow
+    min_deterrence_dwell_seconds: 1.5
     private_zones:
       - porch
       - entry_walkway
@@ -73,9 +104,11 @@ cameras:
   garage:
     display_name: Driveway
     voice_zone: garage
+    announce_toggle: garage_voice_enabled
     has_speaker: true
     duplex_allowed: true
-    min_dwell_seconds: 3.0
+    min_dwell_seconds: 4.0
+    min_deterrence_dwell_seconds: 1.5
     private_zones:
       - driveway
       - side_yard
@@ -83,13 +116,15 @@ cameras:
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/garage_sub1
+      stream_url: rtsp://198.51.100.10:8554/garage_sub1
 
   front_yard:
     display_name: Front Yard
     voice_zone: front_yard
+    announce_toggle: front_yard_announce_enabled
     has_speaker: true
     duplex_allowed: false
+    min_deterrence_dwell_seconds: 1.5
     private_zones:
       - front_yard
       - side_yard
@@ -97,13 +132,14 @@ cameras:
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/front_yard_sub1
+      stream_url: rtsp://198.51.100.10:8554/front_yard_sub1
 
   driveway_side:
     display_name: Side Driveway
     has_speaker: false
     spillover_zone: garage
     spillover_on_night_or_armed: true
+    min_deterrence_dwell_seconds: 1.5
     private_zones:
       - driveway_approach
     arrival_context_source: true
@@ -111,7 +147,7 @@ cameras:
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/driveway_side_sub1
+      stream_url: rtsp://198.51.100.10:8554/driveway_side_sub1
 
   side_yard:
     display_name: Side Yard
@@ -123,7 +159,18 @@ cameras:
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/side_yard_sub1
+      stream_url: rtsp://198.51.100.10:8554/side_yard_sub1
+
+  street_ptz:
+    display_name: Street PTZ
+    triage_enabled: false  # LPR-only; never fires alerts or speaker announcements
+    has_speaker: false
+    private_zones: []
+    lpr_vlm_stream: street_ptz
+    detect_width: 1920
+    detect_height: 1080
+    audio:
+      enabled: false
 
   backyard:
     display_name: Backyard
@@ -131,11 +178,12 @@ cameras:
     spillover_zone: front_yard
     spillover_on_night_or_armed: false
     private_zones: []
+    allow_whole_frame: true  # Explicitly opt in for enclosed private-only views
     exterior_light_entity: light.exterior_backyard
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/backyard_sub1
+      stream_url: rtsp://198.51.100.10:8554/backyard_sub1
 
   alley:
     display_name: Alley
@@ -143,7 +191,8 @@ cameras:
     spillover_zone: garage
     spillover_on_night_or_armed: false
     private_zones: []
+    allow_whole_frame: true
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/alley_sub1
+      stream_url: rtsp://198.51.100.10:8554/alley_sub1

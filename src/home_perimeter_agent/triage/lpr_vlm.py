@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote, urlparse
 
 import av
 import httpx
@@ -41,7 +42,9 @@ def _even_at_least(value: int, minimum: int = 16) -> int:
     return rounded if rounded % 2 == 0 else rounded - 1
 
 
-def _encode_mjpeg_crop(crop: Any, *, max_width: int, max_height: int) -> tuple[bytes, tuple[int, int]]:
+def _encode_mjpeg_crop(
+    crop: Any, *, max_width: int, max_height: int
+) -> tuple[bytes, tuple[int, int]]:
     crop_h, crop_w, _ = crop.shape
     scale = min(1.0, max_width / float(crop_w), max_height / float(crop_h))
     out_w = min(max_width, _even_at_least(round(crop_w * scale)))
@@ -180,6 +183,7 @@ class LprVlmClient:
         *,
         ha_base_url: str = "",
         ha_token: str = "",
+        snapshot_auth_token: str = "",
         frigate_proxy_base: str = "/api/frigate/notifications",
         doorbell_busy_check: DoorbellBusyFn | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -187,6 +191,7 @@ class LprVlmClient:
         self._cfg = cfg
         self._ha_base_url = ha_base_url.rstrip("/")
         self._ha_token = ha_token.strip()
+        self._snapshot_auth_token = snapshot_auth_token.strip()
         self._frigate_proxy_base = frigate_proxy_base.rstrip("/")
         self._doorbell_busy = doorbell_busy_check
         self._semaphore = asyncio.Semaphore(1)
@@ -198,25 +203,93 @@ class LprVlmClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    def _resolve_direct_snapshot_url(
+        self,
+        *,
+        camera: str,
+        event_id: str,
+        stream: str,
+        snapshot_url: str | None,
+    ) -> str:
+        raw = ""
+        if snapshot_url and snapshot_url.strip():
+            raw = snapshot_url.strip()
+        else:
+            tmpl = self._cfg.snapshot_url_template.strip()
+            if not tmpl:
+                return ""
+            try:
+                raw = tmpl.format(
+                    camera=quote(camera, safe=""),
+                    event_id=quote(event_id, safe=""),
+                    stream=quote(stream, safe=""),
+                )
+            except (KeyError, ValueError):
+                LOGGER.warning("[lpr-vlm:%s] invalid snapshot_url_template", camera)
+                return ""
+        parsed = urlparse(raw)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            LOGGER.warning("[lpr-vlm:%s] rejected non-http(s) direct snapshot URL", camera)
+            return ""
+        return raw
+
     async def _fetch_cropped_image(
         self,
         *,
         camera: str,
         event_id: str,
         stream: str,
+        snapshot_url: str | None,
         box: tuple[float, float, float, float] | None,
         detect_width: int,
         detect_height: int,
     ) -> tuple[bytes, tuple[int, int], str] | None:
+        if self._cfg.snapshot_source == "direct_url":
+            direct_url = self._resolve_direct_snapshot_url(
+                camera=camera,
+                event_id=event_id,
+                stream=stream,
+                snapshot_url=snapshot_url,
+            )
+            if not direct_url:
+                return None
+            headers = (
+                {"Authorization": f"Bearer {self._snapshot_auth_token}"}
+                if self._snapshot_auth_token
+                else {}
+            )
+            try:
+                resp = await self._client.get(direct_url, headers=headers)
+                resp.raise_for_status()
+                if not resp.content:
+                    LOGGER.debug("[lpr-vlm:%s] direct snapshot returned empty body", camera)
+                    return None
+                cropped_jpg, crop_size = await asyncio.to_thread(
+                    crop_frame_for_lpr,
+                    resp.content,
+                    box=box,
+                    detect_width=detect_width,
+                    detect_height=detect_height,
+                    max_width=self._cfg.crop_max_width,
+                    max_height=self._cfg.crop_max_height,
+                    padding_ratio=self._cfg.crop_padding_ratio,
+                )
+                return cropped_jpg, crop_size, "vlm_direct_url"
+            except Exception:
+                LOGGER.debug(
+                    "[lpr-vlm:%s] direct snapshot fetch failed",
+                    camera,
+                    exc_info=True,
+                )
+                return None
+
         if (
             self._cfg.snapshot_source == "ha_frigate_proxy"
             and self._ha_base_url
             and self._ha_token
             and event_id
         ):
-            snap_url = (
-                f"{self._ha_base_url}{self._frigate_proxy_base}/{event_id}/snapshot.jpg"
-            )
+            snap_url = f"{self._ha_base_url}{self._frigate_proxy_base}/{event_id}/snapshot.jpg"
             try:
                 resp = await self._client.get(
                     snap_url,
@@ -268,11 +341,18 @@ class LprVlmClient:
         event_id: str,
         stream: str,
         box: tuple[float, float, float, float] | None,
+        snapshot_url: str | None = None,
         detect_width: int = 0,
         detect_height: int = 0,
     ) -> LprVlmResult | None:
         if not self._cfg.enabled:
             return None
+        has_direct = bool(
+            self._cfg.snapshot_source == "direct_url"
+            and self._resolve_direct_snapshot_url(
+                camera=camera, event_id=event_id, stream=stream, snapshot_url=snapshot_url
+            )
+        )
         has_ha_proxy = bool(
             self._cfg.snapshot_source == "ha_frigate_proxy"
             and self._ha_base_url
@@ -280,7 +360,7 @@ class LprVlmClient:
             and event_id
         )
         has_go2rtc = bool(self._cfg.go2rtc_base_url and stream)
-        if not (has_ha_proxy or has_go2rtc):
+        if not (has_direct or has_ha_proxy or has_go2rtc):
             return None
         if self._doorbell_busy is not None:
             try:
@@ -297,6 +377,7 @@ class LprVlmClient:
                 camera=camera,
                 event_id=event_id,
                 stream=stream,
+                snapshot_url=snapshot_url,
                 box=box,
                 detect_width=detect_width,
                 detect_height=detect_height,
@@ -390,10 +471,12 @@ class LprMqttPublisher:
         *,
         mqtt_prefix: str = "perimeter/lpr",
         discovery_prefix: str = "homeassistant",
+        model_id: str = "OpenAI-compatible VLM",
     ) -> None:
         self._publish = publish_fn
-        self._mqtt_prefix = mqtt_prefix.rstrip("/")
-        self._discovery_prefix = discovery_prefix.rstrip("/")
+        self._mqtt_prefix = mqtt_prefix.strip().rstrip("/")
+        self._discovery_prefix = discovery_prefix.strip().rstrip("/")
+        self._model_id = model_id.strip() or "OpenAI-compatible VLM"
 
     def state_topic(self, camera: str) -> str:
         return f"{self._mqtt_prefix}/{camera}"
@@ -402,6 +485,8 @@ class LprMqttPublisher:
         return f"{self._discovery_prefix}/sensor/home_perimeter_agent/{camera}_lpr/config"
 
     def publish_discovery(self, camera: str, display_name: str) -> None:
+        if not self._discovery_prefix:
+            return
         payload = {
             "name": f"{display_name} VLM License Plate",
             "unique_id": f"home_perimeter_agent_{camera}_vlm_lpr",
@@ -413,7 +498,7 @@ class LprMqttPublisher:
                 "identifiers": [f"home_perimeter_agent_{camera}"],
                 "name": f"Perimeter LPR ({display_name})",
                 "manufacturer": "home-perimeter-agent",
-                "model": "4K Crop + Qwen3.5-4B VLM",
+                "model": f"Cropped Snapshot + {self._model_id}",
             },
         }
         self._publish(self.discovery_topic(camera), json.dumps(payload), retain=True, qos=1)

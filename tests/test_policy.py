@@ -332,7 +332,7 @@ def test_l0_l1_l2_review_routing_and_speakerless_spillover(cfg: PerimeterConfig)
     assert any(isinstance(a, NotifyAction) and a.priority == "high" for a in dec_day.actions)
     assert not any(isinstance(a, AnnounceAction) for a in dec_day.actions)
 
-    # L1 on speakerless garage_side during armed_night: spillover announce to garage + light
+    # L1 on speakerless driveway_side during armed_night: spillover announce to garage + light
     dec_night = evaluate_review(l1_side, night_snap, cfg)
     announce = [a for a in dec_night.actions if isinstance(a, AnnounceAction)]
     assert len(announce) == 1
@@ -430,17 +430,17 @@ def test_delivery_and_arrival_context(cfg: PerimeterConfig) -> None:
 def test_mqtt_parsers_and_entity_store(cfg: PerimeterConfig) -> None:
     rev = parse_review_payload(
         '{"type":"new","after":{"id":"rev1","camera":"garage","severity":"alert",'
-        '"data":{"zones":["Driveway_Parking"],"objects":["person"],"detections":["det1"],'
+        '"data":{"zones":["driveway"],"objects":["person"],"detections":["det1"],'
         '"metadata":{"potential_threat_level":1,"title":"Loitering","shortSummary":"At door","confidence":0.85}}}}'
     )
     assert rev is not None
     assert rev.threat_level == 1
     assert rev.event_id == "det1"
-    assert rev.zones == ("Driveway_Parking",)
+    assert rev.zones == ("driveway",)
 
     ev = parse_event_payload(
         '{"type":"update","after":{"id":"ev1","camera":"garage","label":"person",'
-        '"current_zones":["Driveway_Parking"],"start_time":100.0,"frame_time":104.5,'
+        '"current_zones":["driveway"],"start_time":100.0,"frame_time":104.5,'
         '"sub_label":["Bob",0.9]}}'
     )
     assert ev is not None
@@ -921,3 +921,222 @@ def test_daytime_audio_anomaly_with_notify_off_suppresses_without_lighting(
     assert decision.actions == ()
     assert decision.suppressed is True
     assert decision.reason == "audio_downstream_toggles_off"
+
+
+def test_empty_private_zones_fails_closed_unless_allow_whole_frame(
+    cfg: PerimeterConfig,
+) -> None:
+    night_snap = _daytime_clear_snapshot(alarm_state="armed_night", quiet_hours="on")
+    closed_cam = cfg.cameras["alley"].model_copy(
+        update={"private_zones": [], "allow_whole_frame": False}
+    )
+    closed_cfg = cfg.model_copy(update={"cameras": {**cfg.cameras, "alley": closed_cam}})
+
+    person = PersonEvent(
+        event_id="ev-closed-p",
+        camera="alley",
+        event_type="new",
+        label="person",
+        zones=(),
+        dwell_seconds=5.0,
+    )
+    p_dec = evaluate_person_event(person, night_snap, closed_cfg)
+    assert p_dec.suppressed is True
+    assert p_dec.reason == "outside_private_zones"
+    assert p_dec.actions == ()
+
+    review = ReviewEvent(
+        review_id="rev-closed-l2",
+        camera="alley",
+        event_type="new",
+        threat_level=2,
+        zones=(),
+        event_id="ev-closed-p",
+    )
+    r_dec = evaluate_review(review, night_snap, closed_cfg)
+    assert r_dec.suppressed is True
+    assert r_dec.reason == "outside_private_zones"
+    assert r_dec.actions == ()
+
+    # Opt-in allow_whole_frame=True matches empty private_zones
+    open_cam = closed_cam.model_copy(update={"allow_whole_frame": True})
+    open_cfg = cfg.model_copy(update={"cameras": {**cfg.cameras, "alley": open_cam}})
+    assert not evaluate_person_event(person, night_snap, open_cfg).suppressed
+    assert not evaluate_review(review, night_snap, open_cfg).suppressed
+
+
+def test_triage_disabled_camera_suppresses_person_and_review(
+    cfg: PerimeterConfig,
+) -> None:
+    night_snap = _daytime_clear_snapshot(alarm_state="armed_night", quiet_hours="on")
+    disabled_cam = cfg.cameras["garage"].model_copy(
+        update={
+            "triage_enabled": False,
+            "allow_whole_frame": True,
+            "private_zones": ["driveway"],
+        }
+    )
+    disabled_cfg = cfg.model_copy(update={"cameras": {**cfg.cameras, "garage": disabled_cam}})
+
+    person = PersonEvent(
+        event_id="ev-dis-p",
+        camera="garage",
+        event_type="new",
+        label="person",
+        zones=("driveway",),
+        dwell_seconds=10.0,
+    )
+    p_dec = evaluate_person_event(person, night_snap, disabled_cfg)
+    assert p_dec.suppressed is True
+    assert p_dec.reason == "triage_disabled"
+    assert p_dec.actions == ()
+
+    review = ReviewEvent(
+        review_id="rev-dis-l2",
+        camera="garage",
+        event_type="new",
+        threat_level=2,
+        zones=("driveway",),
+        event_id="ev-dis-p",
+    )
+    r_dec = evaluate_review(review, night_snap, disabled_cfg)
+    assert r_dec.suppressed is True
+    assert r_dec.reason == "triage_disabled"
+    assert r_dec.actions == ()
+
+
+async def test_night_deterrence_respects_min_deterrence_dwell_seconds(
+    cfg: PerimeterConfig,
+) -> None:
+    cam = cfg.cameras["front_yard"].model_copy(update={"min_deterrence_dwell_seconds": 2.0})
+    dwell_cfg = cfg.model_copy(update={"cameras": {**cfg.cameras, "front_yard": cam}})
+    night_snap = _daytime_clear_snapshot(alarm_state="armed_night", quiet_hours="on")
+
+    short_ev = PersonEvent(
+        event_id="ev-dwell",
+        camera="front_yard",
+        event_type="new",
+        label="person",
+        zones=("front_yard",),
+        dwell_seconds=0.5,
+    )
+    dec_short = evaluate_person_event(short_ev, night_snap, dwell_cfg)
+    assert not any(isinstance(a, AnnounceAction) for a in dec_short.actions)
+    assert any(isinstance(a, NotifyAction) for a in dec_short.actions)
+    assert any(isinstance(a, LightAction) for a in dec_short.actions)
+
+    long_ev = PersonEvent(
+        event_id="ev-dwell",
+        camera="front_yard",
+        event_type="update",
+        label="person",
+        zones=("front_yard",),
+        dwell_seconds=2.5,
+    )
+    dec_long = evaluate_person_event(long_ev, night_snap, dwell_cfg)
+    assert any(isinstance(a, AnnounceAction) for a in dec_long.actions)
+    assert any(isinstance(a, NotifyAction) for a in dec_long.actions)
+    assert any(isinstance(a, LightAction) for a in dec_long.actions)
+
+    # Supervisor sequence: new (0.5s) -> notify + light once; update (2.5s) -> announce once
+    sup = PerimeterSupervisor(Settings(_env_file=None, ha_url="", mqtt_host=""), dwell_cfg)  # type: ignore[call-arg]
+    executed: list[str] = []
+
+    async def fake_exec(actions: tuple[object, ...]) -> None:
+        executed.extend(type(a).__name__ for a in actions)
+
+    sup._execute_actions_locked = fake_exec  # type: ignore[method-assign]
+    sup.ha_client.store.update(dwell_cfg.house.alarm_entity, "armed_night")
+    sup.ha_client.store.update(dwell_cfg.house.quiet_hours_entity, "on")
+    for ent in (
+        dwell_cfg.house.toggles.notifications_enabled,
+        dwell_cfg.house.toggles.lighting_enabled,
+        dwell_cfg.house.toggles.front_yard_announce_enabled,
+    ):
+        sup.ha_client.store.update(ent, "on")
+
+    await sup._on_person_event(short_ev)
+    assert executed == ["LightAction", "NotifyAction"]
+    await sup._on_person_event(long_ev)
+    assert executed == ["LightAction", "NotifyAction", "AnnounceAction"]
+
+    await sup.stop()
+
+
+async def test_custom_announce_toggle_and_non_garage_duplex_door_stop(
+    cfg: PerimeterConfig,
+) -> None:
+    carport_cam = cfg.cameras["garage"].model_copy(
+        update={
+            "voice_zone": "carport",
+            "announce_toggle": "garage_voice_enabled",
+            "duplex_allowed": True,
+            "stop_on_garage_door_open": True,
+        }
+    )
+    front_door_duplex = cfg.cameras["front_doorbell"].model_copy(
+        update={
+            "voice_zone": "front_door",
+            "duplex_allowed": True,
+        }
+    )
+    custom_cfg = cfg.model_copy(
+        update={
+            "cameras": {
+                **cfg.cameras,
+                "carport_cam": carport_cam,
+                "front_doorbell": front_door_duplex,
+            }
+        }
+    )
+    assert custom_cfg.zone_toggle_key("carport") == "garage_voice_enabled"
+    assert "carport" in custom_cfg.duplex_voice_zones()
+    assert "front_door" not in custom_cfg.duplex_voice_zones()
+
+    # With garage_voice_enabled OFF and front_yard_announce_enabled ON, carport must NOT announce
+    toggles = PolicyToggles(
+        notifications_enabled="off",
+        garage_voice_enabled="off",
+        front_yard_announce_enabled="on",
+        delivery_announce_enabled="off",
+        lighting_enabled="off",
+        audio_sentinel_enabled="off",
+    )
+    night_snap = _daytime_clear_snapshot(
+        alarm_state="armed_night", quiet_hours="on", toggles=toggles
+    )
+    ev = PersonEvent(
+        event_id="ev-cp",
+        camera="carport_cam",
+        event_type="new",
+        label="person",
+        zones=("driveway",),
+    )
+    assert not any(
+        isinstance(a, AnnounceAction)
+        for a in evaluate_person_event(ev, night_snap, custom_cfg).actions
+    )
+
+    # Opening garage door stops active duplex session on carport (stop_on_garage_door_open=True)
+    # but does NOT stop unrelated front_door duplex session.
+    sup = PerimeterSupervisor(Settings(_env_file=None, ha_url="", mqtt_host=""), custom_cfg)  # type: ignore[call-arg]
+    stopped: list[str] = []
+
+    async def fake_exec(actions: tuple[object, ...]) -> None:
+        for a in actions:
+            if isinstance(a, StopVoiceSessionAction):
+                stopped.append(a.session_id)
+
+    sup._execute_actions_locked = fake_exec  # type: ignore[method-assign]
+    sup._active_session_id = "sess-front-door-1"
+    sup._active_voice_zone = "front_door"
+    sup.ha_client.store.update(custom_cfg.house.garage_door_entity, "open")
+    await sup._on_ha_state_change(custom_cfg.house.garage_door_entity, "closed", "open")
+    assert stopped == []
+
+    sup._active_session_id = "sess-carport-1"
+    sup._active_voice_zone = "carport"
+    await sup._on_ha_state_change(custom_cfg.house.garage_door_entity, "closed", "open")
+    assert stopped == ["sess-carport-1"]
+
+    await sup.stop()

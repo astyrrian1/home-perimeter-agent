@@ -308,7 +308,7 @@ class PolicyDecision:
 
 def _zone_matches_camera(event_zones: tuple[str, ...], cam: CameraConfig) -> bool:
     if not cam.private_zones:
-        return True
+        return cam.allow_whole_frame
     if not event_zones:
         return False
     allowed = {z.lower() for z in cam.private_zones}
@@ -343,14 +343,20 @@ def evaluate_review(
     cam = cfg.cameras.get(event.camera)
     if cam is None:
         return PolicyDecision(reason="unknown_camera", suppressed=True)
+    if not cam.triage_enabled:
+        return PolicyDecision(reason="triage_disabled", suppressed=True)
 
     # Fail closed when private_zones are configured and event.zones is empty or disjoint.
     if not _zone_matches_camera(event.zones, cam):
         return PolicyDecision(reason="outside_private_zones", suppressed=True)
 
-    proxy_base = cfg.notifications.frigate_proxy_base.rstrip("/")
-    snap_url = f"{proxy_base}/{event.event_id}/snapshot.jpg" if event.event_id else None
-    clip_url = f"{proxy_base}/{event.event_id}/clip.mp4" if event.event_id else None
+    proxy_base = cfg.notifications.frigate_proxy_base.strip().rstrip("/")
+    snap_url = (
+        f"{proxy_base}/{event.event_id}/snapshot.jpg" if (proxy_base and event.event_id) else None
+    )
+    clip_url = (
+        f"{proxy_base}/{event.event_id}/clip.mp4" if (proxy_base and event.event_id) else None
+    )
     display = cam.display_name
     tag = f"perimeter-rev-{event.review_id}"
     actions: list[PolicyAction] = []
@@ -503,7 +509,10 @@ def evaluate_person_event(
             )
         return PolicyDecision(reason="event_end_noop", suppressed=True)
 
-    # Vehicle / arrival cross-camera context note (e.g., garage_side LPR or carrier).
+    if not cam.triage_enabled:
+        return PolicyDecision(reason="triage_disabled", suppressed=True)
+
+    # Vehicle / arrival cross-camera context note (e.g., driveway_side LPR or carrier).
     label_lower = event.label.strip().lower()
     if cam.arrival_context_source and label_lower in {
         "car",
@@ -573,7 +582,11 @@ def evaluate_person_event(
             cam,
             allow_spillover=cam.spillover_on_night_or_armed,
         )
-        if target_zone and snapshot.toggles.can_announce_zone(target_zone, cfg):
+        if (
+            target_zone
+            and snapshot.toggles.can_announce_zone(target_zone, cfg)
+            and event.dwell_seconds >= cam.min_deterrence_dwell_seconds
+        ):
             actions.append(
                 AnnounceAction(
                     zone_id=target_zone,
@@ -591,7 +604,17 @@ def evaluate_person_event(
         if snapshot.toggles.can_control_lights() and cam.exterior_light_entity:
             actions.append(LightAction(entity_ids=(cam.exterior_light_entity,)))
         if snapshot.toggles.can_notify():
-            proxy_base = cfg.notifications.frigate_proxy_base.rstrip("/")
+            proxy_base = cfg.notifications.frigate_proxy_base.strip().rstrip("/")
+            snap_url = (
+                f"{proxy_base}/{event.event_id}/snapshot.jpg"
+                if (proxy_base and event.event_id)
+                else None
+            )
+            clip_url = (
+                f"{proxy_base}/{event.event_id}/clip.mp4"
+                if (proxy_base and event.event_id)
+                else None
+            )
             actions.append(
                 NotifyAction(
                     tag=f"perimeter-person-{event.event_id}",
@@ -604,8 +627,8 @@ def evaluate_person_event(
                     channels=("mobile", "signal"),
                     camera=event.camera,
                     event_id=event.event_id,
-                    snapshot_url=f"{proxy_base}/{event.event_id}/snapshot.jpg",
-                    clip_url=f"{proxy_base}/{event.event_id}/clip.mp4",
+                    snapshot_url=snap_url,
+                    clip_url=clip_url,
                 )
             )
         if not actions:
@@ -643,9 +666,11 @@ def evaluate_garage_door_change(
     active_session_id: str | None,
     active_voice_zone: str | None,
     garage_zone: str = "garage",
+    garage_zones: frozenset[str] | tuple[str, ...] | None = None,
 ) -> PolicyDecision:
-    """Stop an active garage duplex session immediately when the garage door opens."""
-    if not active_session_id or active_voice_zone != garage_zone:
+    """Stop an active driveway/garage duplex session immediately when the garage door opens."""
+    allowed_zones = garage_zones if garage_zones is not None else frozenset({garage_zone})
+    if not active_session_id or active_voice_zone not in allowed_zones:
         return PolicyDecision(reason="no_active_garage_session", suppressed=True)
     if is_strictly_open(new_state) or normalize_state(new_state) == "opening":
         return PolicyDecision(

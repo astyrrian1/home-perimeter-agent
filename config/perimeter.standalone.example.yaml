@@ -1,0 +1,87 @@
+# Standalone example configuration — NO Home Assistant, NO Frigate, NO go2rtc, NO home-voice-agent.
+# Events arrive via Bearer-authenticated HTTP webhooks:
+#   POST /v1/events/detection
+#   POST /v1/events/review
+#   POST /v1/state
+# Actions dispatch to generic HTTP webhooks (or structured logs when backend='log').
+
+state:
+  backend: static
+  defaults:
+    alarm_state: disarmed
+    occupied: "on"
+    guest_mode: "off"
+    party_mode: "off"
+    quiet_hours: "off"
+    housekeeper_timer: idle
+    garage_door: closed
+    # All opt-in toggles default to "off" (fail-closed) unless explicitly enabled here or via POST /v1/state.
+    notifications_enabled: "off"
+    garage_voice_enabled: "off"
+    front_yard_announce_enabled: "off"
+    delivery_announce_enabled: "off"
+    lighting_enabled: "off"
+    audio_sentinel_enabled: "off"
+
+event_source:
+  backend: webhook
+
+notifications:
+  backend: webhook
+  webhook_url: https://hooks.example.invalid/perimeter/notify
+  frigate_proxy_base: ""
+  dedupe_window_seconds: 120
+
+lighting:
+  backend: webhook
+  webhook_url: https://hooks.example.invalid/perimeter/lights
+
+voice_agent:
+  backend: none  # Set to "webhook" with webhook_url to emit announcement webhooks
+
+stt:
+  base_url: http://127.0.0.1:13320
+  model_id: openai/whisper-large-v3-turbo
+  timeout_seconds: 10.0
+  min_words: 2
+
+audio_sentinel:
+  hpf_cutoff_hz: 250.0
+  vad_threshold: 0.58
+  min_speech_ms: 400
+  end_silence_ms: 600
+  max_clip_ms: 8000
+  pre_roll_ms: 300
+  mqtt_prefix: perimeter/audio
+  ha_discovery_prefix: ""
+
+lpr_vlm:
+  enabled: false
+  snapshot_source: direct_url
+  snapshot_url_template: https://cameras.example.invalid/snapshot/{camera}.jpg
+  base_url: http://127.0.0.1:13324
+  model_id: open-vlm-ocr
+  crop_max_width: 768
+  crop_max_height: 384
+  min_car_area_ratio: 0.015
+  cooldown_seconds: 15.0
+
+cameras:
+  front_entry:
+    display_name: Front Entry
+    private_zones:
+      - walkway
+    min_deterrence_dwell_seconds: 1.5
+    exterior_light_entity: light.front_entry
+    audio:
+      enabled: true
+      always_on: false
+      stream_url: rtsp://198.51.100.20:554/stream1
+
+  back_patio:
+    display_name: Back Patio
+    private_zones: []
+    allow_whole_frame: true
+    exterior_light_entity: light.back_patio
+    audio:
+      enabled: false

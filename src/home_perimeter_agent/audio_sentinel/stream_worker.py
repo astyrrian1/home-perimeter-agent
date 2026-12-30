@@ -148,9 +148,11 @@ class CameraAudioStreamWorker:
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """Stream RTSP audio via PyAV with exponential backoff reconnect."""
-        rtsp_url = (self.cam_cfg.audio.rtsp_url or "").strip()
+        rtsp_url = self.cam_cfg.audio.effective_stream_url
         if not self.cam_cfg.audio.enabled or not rtsp_url:
-            LOGGER.info("[audio:%s] disabled (no rtsp_url or audio.enabled=false)", self.camera)
+            LOGGER.info(
+                "[audio:%s] disabled (no stream_url/rtsp_url or audio.enabled=false)", self.camera
+            )
             return
 
         backoff = self.audio_cfg.reconnect_initial_seconds

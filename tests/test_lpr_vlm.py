@@ -138,9 +138,7 @@ def test_crop_frame_for_lpr_always_within_max_bounds(
         ("not json at all", None),
     ],
 )
-def test_parse_vlm_plate_response(
-    content: str, expected: tuple[str, float] | None
-) -> None:
+def test_parse_vlm_plate_response(content: str, expected: tuple[str, float] | None) -> None:
     assert (
         parse_vlm_plate_response(
             content,
@@ -168,13 +166,7 @@ async def test_lpr_vlm_client_reads_plate_and_redacts_info_logs(
         return httpx.Response(
             200,
             json={
-                "choices": [
-                    {
-                        "message": {
-                            "content": '{"plate": "KLM8421", "confidence": 0.88}'
-                        }
-                    }
-                ]
+                "choices": [{"message": {"content": '{"plate": "KLM8421", "confidence": 0.88}'}}]
             },
         )
 
@@ -219,9 +211,7 @@ async def test_lpr_vlm_client_yields_when_disabled_or_doorbell_busy() -> None:
         transport=httpx.MockTransport(handler),
     )
     assert (
-        await disabled_client.read_plate(
-            camera="cam", event_id="e1", stream="cam", box=None
-        )
+        await disabled_client.read_plate(camera="cam", event_id="e1", stream="cam", box=None)
         is None
     )
 
@@ -230,12 +220,7 @@ async def test_lpr_vlm_client_yields_when_disabled_or_doorbell_busy() -> None:
         doorbell_busy_check=busy_true,
         transport=httpx.MockTransport(handler),
     )
-    assert (
-        await busy_client.read_plate(
-            camera="cam", event_id="e1", stream="cam", box=None
-        )
-        is None
-    )
+    assert await busy_client.read_plate(camera="cam", event_id="e1", stream="cam", box=None) is None
     assert calls == []
     await disabled_client.aclose()
     await busy_client.aclose()
@@ -247,7 +232,7 @@ def test_lpr_mqtt_publisher_discovery_and_state_payload() -> None:
     def pub(topic: str, payload: str, *, retain: bool = False, qos: int = 0) -> None:
         published.append((topic, payload, retain, qos))
 
-    publisher = LprMqttPublisher(pub)
+    publisher = LprMqttPublisher(pub, model_id="custom-vlm-2b")
     publisher.publish_discovery("driveway_side", "Side Driveway")
     publisher.publish_plate(
         LprVlmResult(
@@ -269,6 +254,15 @@ def test_lpr_mqtt_publisher_discovery_and_state_payload() -> None:
     assert disc["name"] == "Side Driveway VLM License Plate"
     assert disc["state_topic"] == "perimeter/lpr/driveway_side"
     assert disc["value_template"] == "{{ value_json.plate }}"
+    assert "custom-vlm-2b" in disc["device"]["model"]
+
+    # Empty discovery_prefix skips HA MQTT Discovery cleanly
+    no_disc_pub: list[tuple[str, str, bool, int]] = []
+    LprMqttPublisher(
+        lambda t, p, *, retain=False, qos=0: no_disc_pub.append((t, p, retain, qos)),
+        discovery_prefix="",
+    ).publish_discovery("driveway_side", "Side Driveway")
+    assert no_disc_pub == []
 
     state_topic, state_body, state_retain, state_qos = published[1]
     assert state_topic == "perimeter/lpr/driveway_side"
@@ -315,7 +309,9 @@ async def test_supervisor_schedules_vlm_second_pass_and_gates_context_push() -> 
         vlm_calls += 1
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": '{"plate": "TEX9081", "confidence": 0.93}'}}]},
+            json={
+                "choices": [{"message": {"content": '{"plate": "TEX9081", "confidence": 0.93}'}}]
+            },
         )
 
     def voice_handler(request: httpx.Request) -> httpx.Response:
@@ -435,7 +431,9 @@ async def test_lpr_vlm_prefers_ha_frigate_proxy_and_falls_back_to_go2rtc() -> No
             return httpx.Response(200, content=snap_jpg)
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": '{"plate": "XYT9128", "confidence": 0.94}'}}]},
+            json={
+                "choices": [{"message": {"content": '{"plate": "XYT9128", "confidence": 0.94}'}}]
+            },
         )
 
     cfg = LprVlmConfig(
@@ -453,9 +451,9 @@ async def test_lpr_vlm_prefers_ha_frigate_proxy_and_falls_back_to_go2rtc() -> No
         transport=httpx.MockTransport(ok_handler),
     )
     res = await client.read_plate(
-        camera="street_round_room",
+        camera="street_ptz",
         event_id="evt-proxy-1",
-        stream="street_round_room",
+        stream="street_ptz",
         box=None,
     )
     assert res is not None
@@ -477,7 +475,9 @@ async def test_lpr_vlm_prefers_ha_frigate_proxy_and_falls_back_to_go2rtc() -> No
             return httpx.Response(200, content=snap_jpg)
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": '{"plate": "HYG2132", "confidence": 0.91}'}}]},
+            json={
+                "choices": [{"message": {"content": '{"plate": "HYG2132", "confidence": 0.91}'}}]
+            },
         )
 
     fb_client = LprVlmClient(
@@ -487,9 +487,9 @@ async def test_lpr_vlm_prefers_ha_frigate_proxy_and_falls_back_to_go2rtc() -> No
         transport=httpx.MockTransport(fallback_handler),
     )
     fb_res = await fb_client.read_plate(
-        camera="street_round_room",
+        camera="street_ptz",
         event_id="evt-proxy-404",
-        stream="street_round_room",
+        stream="street_ptz",
         box=(0.1, 0.2, 0.8, 0.9),
     )
     assert fb_res is not None
