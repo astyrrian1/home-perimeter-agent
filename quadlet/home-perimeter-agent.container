@@ -21,8 +21,6 @@ NoNewPrivileges=true
 ReadOnly=true
 Tmpfs=/tmp:rw,noexec,nosuid,size=64m
 LogDriver=journald
-MemoryMax=512M
-CPUQuota=100%
 HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/healthz', timeout=5).read()"
 HealthInterval=30s
 HealthTimeout=10s
@@ -34,6 +32,8 @@ HealthOnFailure=restart
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=60
+MemoryMax=512M
+CPUQuota=100%
 
 [Install]
 WantedBy=default.target
