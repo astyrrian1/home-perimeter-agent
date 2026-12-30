@@ -1,0 +1,470 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from home_perimeter_agent.ha_client import EntityStateStore
+from home_perimeter_agent.settings import PerimeterConfig, load_perimeter_config
+from home_perimeter_agent.triage.mqtt_consumer import parse_event_payload, parse_review_payload
+from home_perimeter_agent.triage.notifier import PerimeterNotifier
+from home_perimeter_agent.triage.policy import (
+    AnnounceAction,
+    AudioAnomalyEvent,
+    HouseSnapshot,
+    LightAction,
+    NotifyAction,
+    PersonEvent,
+    PolicyToggles,
+    ReviewEvent,
+    SetContextAction,
+    StartVoiceSessionAction,
+    StopVoiceSessionAction,
+    evaluate_audio_anomaly,
+    evaluate_garage_door_change,
+    evaluate_person_event,
+    evaluate_review,
+)
+
+EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "config" / "perimeter.example.yaml"
+
+
+@pytest.fixture
+def cfg() -> PerimeterConfig:
+    return load_perimeter_config(EXAMPLE_CONFIG)
+
+
+def _all_on_toggles() -> PolicyToggles:
+    return PolicyToggles(
+        notifications_enabled="on",
+        garage_voice_enabled="on",
+        front_yard_announce_enabled="on",
+        delivery_announce_enabled="on",
+        lighting_enabled="on",
+        audio_sentinel_enabled="on",
+    )
+
+
+def _all_off_toggles() -> PolicyToggles:
+    return PolicyToggles(
+        notifications_enabled="off",
+        garage_voice_enabled="off",
+        front_yard_announce_enabled="off",
+        delivery_announce_enabled="off",
+        lighting_enabled="off",
+        audio_sentinel_enabled="off",
+    )
+
+
+def _daytime_clear_snapshot(**overrides: object) -> HouseSnapshot:
+    base: dict[str, object] = {
+        "alarm_state": "disarmed",
+        "occupied": "on",
+        "guest_mode": "off",
+        "party_mode": "off",
+        "quiet_hours": "off",
+        "housekeeper_timer": "idle",
+        "garage_door": "closed",
+        "toggles": _all_on_toggles(),
+    }
+    base.update(overrides)
+    return HouseSnapshot(**base)  # type: ignore[arg-type]
+
+
+def test_all_toggles_off_produces_zero_actions_everywhere(cfg: PerimeterConfig) -> None:
+    for alarm in ("disarmed", "armed_away", "armed_night"):
+        for quiet in ("off", "on"):
+            snap = _daytime_clear_snapshot(
+                alarm_state=alarm,
+                quiet_hours=quiet,
+                toggles=_all_off_toggles(),
+            )
+            for level in (0, 1, 2):
+                rev = ReviewEvent(
+                    review_id=f"rev-{level}",
+                    camera="garage",
+                    event_type="new",
+                    threat_level=level,
+                    title="Test",
+                    short_summary="Test summary",
+                    zones=("Driveway_Parking",),
+                    objects=("person",),
+                    event_id="evt-1",
+                )
+                assert evaluate_review(rev, snap, cfg).actions == ()
+
+            for cam, zone in (
+                ("garage", ("Driveway_Parking",)),
+                ("front_yard_side", ("front_yard",)),
+                ("backyard", ()),
+                ("alley", ()),
+                ("garage_side", ("Driveway_Area",)),
+            ):
+                person = PersonEvent(
+                    event_id="evt-p1",
+                    camera=cam,
+                    event_type="new",
+                    label="person",
+                    zones=zone,
+                    dwell_seconds=10.0,
+                )
+                assert evaluate_person_event(person, snap, cfg).actions == ()
+
+            audio = AudioAnomalyEvent(
+                camera="backyard",
+                transcript="check that gate",
+                duration_ms=1400,
+                vad_peak=0.92,
+                timestamp_iso="2026-12-30T08:00:00+00:00",
+            )
+            assert evaluate_audio_anomaly(audio, snap, cfg).actions == ()
+
+
+@pytest.mark.parametrize("bad_state", [None, "", "unknown", "unavailable"])
+def test_unknown_or_unavailable_toggles_fail_closed(
+    cfg: PerimeterConfig, bad_state: str | None
+) -> None:
+    toggles = PolicyToggles(
+        notifications_enabled=bad_state,
+        garage_voice_enabled=bad_state,
+        front_yard_announce_enabled=bad_state,
+        delivery_announce_enabled=bad_state,
+        lighting_enabled=bad_state,
+        audio_sentinel_enabled=bad_state,
+    )
+    snap = _daytime_clear_snapshot(alarm_state="armed_night", quiet_hours="on", toggles=toggles)
+    rev = ReviewEvent(
+        review_id="r2",
+        camera="front_yard_side",
+        event_type="new",
+        threat_level=2,
+        zones=("front_yard",),
+        event_id="e2",
+    )
+    assert evaluate_review(rev, snap, cfg).actions == ()
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("alarm_state", "unknown"),
+        ("alarm_state", "unavailable"),
+        ("alarm_state", "armed_home"),
+        ("quiet_hours", "unknown"),
+        ("quiet_hours", "on"),
+        ("guest_mode", "on"),
+        ("guest_mode", "unknown"),
+        ("party_mode", "on"),
+        ("party_mode", "unavailable"),
+        ("housekeeper_timer", "active"),
+        ("housekeeper_timer", "unknown"),
+        ("garage_door", "open"),
+        ("garage_door", "opening"),
+        ("garage_door", "unknown"),
+        ("garage_door", "unavailable"),
+    ],
+)
+def test_daytime_garage_duplex_fails_closed_on_blocking_or_unknown_states(
+    cfg: PerimeterConfig,
+    field_name: str,
+    bad_value: str,
+) -> None:
+    snap = _daytime_clear_snapshot(**{field_name: bad_value})
+    event = PersonEvent(
+        event_id="ev-garage",
+        camera="garage",
+        event_type="update",
+        label="person",
+        zones=("Driveway_Parking",),
+        dwell_seconds=5.0,
+    )
+    decision = evaluate_person_event(event, snap, cfg)
+    assert not any(isinstance(a, StartVoiceSessionAction) for a in decision.actions)
+
+
+def test_daytime_garage_duplex_starts_and_stops(cfg: PerimeterConfig) -> None:
+    snap = _daytime_clear_snapshot()
+    too_short = PersonEvent(
+        event_id="ev-1",
+        camera="garage",
+        event_type="new",
+        zones=("Driveway_Parking",),
+        dwell_seconds=1.5,
+    )
+    assert evaluate_person_event(too_short, snap, cfg).suppressed
+
+    recognized = PersonEvent(
+        event_id="ev-2",
+        camera="garage",
+        event_type="update",
+        zones=("Driveway_Parking",),
+        dwell_seconds=6.0,
+        recognized_face="Alice",
+    )
+    assert evaluate_person_event(recognized, snap, cfg).suppressed
+
+    qualifies = PersonEvent(
+        event_id="ev-3",
+        camera="garage",
+        event_type="update",
+        zones=("Driveway_Parking",),
+        dwell_seconds=4.0,
+    )
+    start_dec = evaluate_person_event(
+        qualifies,
+        snap,
+        cfg,
+        arrival_context="amazon entered driveway (Side Driveway)",
+    )
+    assert len(start_dec.actions) == 1
+    assert isinstance(start_dec.actions[0], StartVoiceSessionAction)
+    assert start_dec.actions[0].zone_id == "garage"
+    assert "amazon" in start_dec.actions[0].context
+
+    # Already active -> do not double-start
+    dup = evaluate_person_event(
+        qualifies,
+        snap,
+        cfg,
+        active_session_id="sess-1",
+        active_voice_zone="garage",
+    )
+    assert dup.actions == ()
+
+    # Departure stops active session
+    departed = PersonEvent(
+        event_id="ev-3",
+        camera="garage",
+        event_type="end",
+        label="person",
+        zones=("Driveway_Parking",),
+    )
+    stop_dec = evaluate_person_event(
+        departed,
+        snap,
+        cfg,
+        active_session_id="sess-1",
+        active_voice_zone="garage",
+    )
+    assert stop_dec.actions == (
+        StopVoiceSessionAction(session_id="sess-1", reason="person_departed"),
+    )
+
+    # Garage door opening stops active session immediately
+    door_dec = evaluate_garage_door_change(
+        "open",
+        active_session_id="sess-1",
+        active_voice_zone="garage",
+    )
+    assert door_dec.actions == (
+        StopVoiceSessionAction(session_id="sess-1", reason="garage_door_opened"),
+    )
+    assert (
+        evaluate_garage_door_change(
+            "closed",
+            active_session_id="sess-1",
+            active_voice_zone="garage",
+        ).actions
+        == ()
+    )
+
+
+def test_l0_l1_l2_review_routing_and_speakerless_spillover(cfg: PerimeterConfig) -> None:
+    day_snap = _daytime_clear_snapshot()
+    night_snap = _daytime_clear_snapshot(alarm_state="armed_night", quiet_hours="on")
+
+    # L0 suppressed on garage
+    l0 = ReviewEvent(
+        review_id="r0",
+        camera="garage",
+        event_type="end",
+        threat_level=0,
+        zones=("Driveway_Parking",),
+        objects=("person",),
+        event_id="e0",
+    )
+    assert evaluate_review(l0, day_snap, cfg).suppressed
+
+    # L0 package allowed on front_doorbell
+    l0_pkg = ReviewEvent(
+        review_id="r0p",
+        camera="front_doorbell",
+        event_type="end",
+        threat_level=0,
+        zones=("porch",),
+        objects=("package",),
+        event_id="e0p",
+    )
+    pkg_dec = evaluate_review(l0_pkg, day_snap, cfg)
+    assert len(pkg_dec.actions) == 1
+    assert isinstance(pkg_dec.actions[0], NotifyAction)
+    assert pkg_dec.actions[0].priority == "normal"
+    assert pkg_dec.actions[0].channels == ("mobile",)
+
+    # L1 on speakerless garage_side during daytime: notify only (no spillover)
+    l1_side = ReviewEvent(
+        review_id="r1-day",
+        camera="garage_side",
+        event_type="new",
+        threat_level=1,
+        title="Person probing vehicle",
+        short_summary="Unknown person checked car handle",
+        zones=("Driveway_Area",),
+        event_id="e1d",
+    )
+    dec_day = evaluate_review(l1_side, day_snap, cfg)
+    assert any(isinstance(a, NotifyAction) and a.priority == "high" for a in dec_day.actions)
+    assert not any(isinstance(a, AnnounceAction) for a in dec_day.actions)
+
+    # L1 on speakerless garage_side during armed_night: spillover announce to garage + light
+    dec_night = evaluate_review(l1_side, night_snap, cfg)
+    announce = [a for a in dec_night.actions if isinstance(a, AnnounceAction)]
+    assert len(announce) == 1
+    assert announce[0].zone_id == "garage"
+    assert announce[0].mode == "styled"
+    assert announce[0].tone == "firm"
+    assert announce[0].include_snapshot is True
+    assert announce[0].if_busy == "skip"
+    assert any(isinstance(a, LightAction) for a in dec_night.actions)
+
+    # L1 on backyard (spillover_on_night_or_armed=false): notify + light, NO spillover
+    l1_back = ReviewEvent(
+        review_id="r1-back",
+        camera="backyard",
+        event_type="new",
+        threat_level=1,
+        title="Backyard person",
+        event_id="e1b",
+    )
+    dec_back = evaluate_review(l1_back, night_snap, cfg)
+    assert any(isinstance(a, NotifyAction) for a in dec_back.actions)
+    assert any(isinstance(a, LightAction) for a in dec_back.actions)
+    assert not any(isinstance(a, AnnounceAction) for a in dec_back.actions)
+
+    # L2 on alley: critical notify + spillover deterrence on garage + all exterior lights & warm LEDs
+    l2_alley = ReviewEvent(
+        review_id="r2-alley",
+        camera="alley",
+        event_type="new",
+        threat_level=2,
+        title="Forced entry tool",
+        short_summary="Person carrying crowbar near gate",
+        event_id="e2a",
+    )
+    dec_l2 = evaluate_review(l2_alley, day_snap, cfg)
+    notifs = [a for a in dec_l2.actions if isinstance(a, NotifyAction)]
+    assert len(notifs) == 1
+    assert notifs[0].priority == "critical"
+    assert notifs[0].snapshot_url == "/api/frigate/notifications/e2a/snapshot.jpg"
+    assert notifs[0].clip_url == "/api/frigate/notifications/e2a/clip.mp4"
+    ann = [a for a in dec_l2.actions if isinstance(a, AnnounceAction)]
+    assert len(ann) == 1
+    assert ann[0].zone_id == "garage"
+    lights = [a for a in dec_l2.actions if isinstance(a, LightAction)]
+    assert len(lights) == 1
+    assert lights[0].area_id == "exterior"
+    assert lights[0].warm_leds_switch == "switch.perimeter_warm_leds"
+
+
+def test_delivery_and_arrival_context(cfg: PerimeterConfig) -> None:
+    snap = _daytime_clear_snapshot()
+    arrival = PersonEvent(
+        event_id="ev-arr",
+        camera="garage_side",
+        event_type="new",
+        label="amazon",
+        zones=("Driveway_Area",),
+        license_plate="ABC123",
+    )
+    arr_dec = evaluate_person_event(arrival, snap, cfg)
+    assert len(arr_dec.actions) == 1
+    assert isinstance(arr_dec.actions[0], SetContextAction)
+    assert arr_dec.actions[0].key == "driveway_arrival"
+    assert "ABC123" in arr_dec.actions[0].note
+
+    # Street-only vehicle ignored
+    road_arr = PersonEvent(
+        event_id="ev-road",
+        camera="garage_side",
+        event_type="new",
+        label="car",
+        zones=("road",),
+    )
+    assert evaluate_person_event(road_arr, snap, cfg).suppressed
+
+    # Daytime delivery courtesy announce
+    deliv = PersonEvent(
+        event_id="ev-ups",
+        camera="front_yard_side",
+        event_type="new",
+        label="ups",
+        zones=("front_yard",),
+    )
+    deliv_dec = evaluate_person_event(deliv, snap, cfg)
+    assert len(deliv_dec.actions) == 1
+    assert isinstance(deliv_dec.actions[0], AnnounceAction)
+    assert deliv_dec.actions[0].mode == "verbatim"
+    assert deliv_dec.actions[0].tone == "friendly"
+
+    # Suppressed during guest_mode
+    guest_snap = _daytime_clear_snapshot(guest_mode="on")
+    assert evaluate_person_event(deliv, guest_snap, cfg).suppressed
+
+
+def test_mqtt_parsers_and_entity_store(cfg: PerimeterConfig) -> None:
+    rev = parse_review_payload(
+        '{"type":"new","after":{"id":"rev1","camera":"garage","severity":"alert",'
+        '"data":{"zones":["Driveway_Parking"],"objects":["person"],"detections":["det1"],'
+        '"metadata":{"potential_threat_level":1,"title":"Loitering","shortSummary":"At door","confidence":0.85}}}}'
+    )
+    assert rev is not None
+    assert rev.threat_level == 1
+    assert rev.event_id == "det1"
+    assert rev.zones == ("Driveway_Parking",)
+
+    ev = parse_event_payload(
+        '{"type":"update","after":{"id":"ev1","camera":"garage","label":"person",'
+        '"current_zones":["Driveway_Parking"],"start_time":100.0,"frame_time":104.5,'
+        '"sub_label":["Bob",0.9]}}'
+    )
+    assert ev is not None
+    assert ev.dwell_seconds == pytest.approx(4.5)
+    assert ev.recognized_face == "Bob"
+
+    assert parse_review_payload("not-json") is None
+    assert parse_event_payload("{}") is None
+
+    store = EntityStateStore(watched=frozenset(cfg.house.watched_entities()))
+    changed, _ = store.update(cfg.house.alarm_entity, "armed_away")
+    assert changed is True
+    assert store.get(cfg.house.alarm_entity) == "armed_away"
+    store.update(cfg.house.alarm_entity, "unavailable")
+    assert store.get(cfg.house.alarm_entity) is None
+
+
+async def test_notifier_dedupes_and_formats_urls(cfg: PerimeterConfig) -> None:
+    calls: list[tuple[str, str, str, dict[str, object] | None]] = []
+
+    class FakeHA:
+        async def send_notification(self, service_name, *, title, message, data=None):
+            calls.append((service_name, title, message, data))
+
+    notifier = PerimeterNotifier(FakeHA(), cfg.notifications)  # type: ignore[arg-type]
+    action = NotifyAction(
+        tag="perimeter-rev-123",
+        title="[Driveway] Suspicious",
+        message="Checking handles",
+        priority="high",
+        channels=("mobile", "signal"),
+        camera="garage",
+        event_id="evt-123",
+        snapshot_url="/api/frigate/notifications/evt-123/snapshot.jpg",
+        clip_url="/api/frigate/notifications/evt-123/clip.mp4",
+    )
+    assert await notifier.dispatch(action) is True
+    assert await notifier.dispatch(action) is False
+    assert len(calls) == 2
+    assert calls[0][0] == "notify.mobile_app_owner_phone"
+    assert calls[0][3] is not None
+    assert calls[0][3]["image"] == "/api/frigate/notifications/evt-123/snapshot.jpg"
+    assert "Clip: /api/frigate/notifications/evt-123/clip.mp4" in calls[1][2]

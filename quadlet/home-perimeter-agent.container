@@ -1,0 +1,39 @@
+[Unit]
+Description=Home Perimeter Agent (Frigate Triage + Audio Anomaly Sidecar)
+After=network-online.target home-voice-agent.service
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Container]
+Image=localhost/home-perimeter-agent:0.1.0
+Pull=never
+ContainerName=home-perimeter-agent
+Network=host
+Environment=LISTEN_HOST=127.0.0.1
+Environment=LISTEN_PORT=8191
+Environment=PERIMETER_CONFIG_PATH=/config/perimeter.yaml
+Environment=SILERO_VAD_MODEL_PATH=/app/assets/silero_vad_v5.onnx
+Environment=XDG_CACHE_HOME=/tmp
+EnvironmentFile=%h/.config/home-perimeter-agent/perimeter.env
+Volume=%h/.config/home-perimeter-agent/perimeter.yaml:/config/perimeter.yaml:ro
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+LogDriver=journald
+MemoryMax=512M
+CPUQuota=100%
+HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/readyz', timeout=5).read()"
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=30s
+HealthOnFailure=restart
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=60
+
+[Install]
+WantedBy=default.target

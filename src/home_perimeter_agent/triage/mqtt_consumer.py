@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Callable, Coroutine
+from typing import Any, Literal
+
+import paho.mqtt.client as mqtt
+from paho.mqtt.enums import CallbackAPIVersion
+
+from .policy import PersonEvent, ReviewEvent
+
+LOGGER = logging.getLogger(__name__)
+
+ReviewCallback = Callable[[ReviewEvent], Coroutine[Any, Any, None]]
+PersonCallback = Callable[[PersonEvent], Coroutine[Any, Any, None]]
+
+
+def parse_review_payload(raw_payload: bytes | bytearray | str) -> ReviewEvent | None:
+    """Parse a Frigate 0.18 `frigate/reviews` JSON message."""
+    try:
+        payload = json.loads(raw_payload)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    raw_type = str(payload.get("type") or "").strip().lower()
+    if raw_type not in {"new", "update", "end"}:
+        return None
+    event_type: Literal["new", "update", "end"] = raw_type  # type: ignore[assignment]
+
+    data = payload.get("after") or payload.get("before") or {}
+    if not isinstance(data, dict):
+        return None
+    review_id = str(data.get("id") or "").strip()
+    camera = str(data.get("camera") or "").strip()
+    if not review_id or not camera:
+        return None
+
+    inner_raw = data.get("data")
+    inner: dict[str, Any] = inner_raw if isinstance(inner_raw, dict) else {}
+    metadata_raw = inner.get("metadata")
+    metadata: dict[str, Any] = metadata_raw if isinstance(metadata_raw, dict) else {}
+
+    threat_raw = metadata.get("potential_threat_level", 0)
+    try:
+        threat_level = int(threat_raw)
+    except (TypeError, ValueError):
+        threat_level = 0
+
+    confidence_raw = metadata.get("confidence")
+    confidence: float | None = None
+    if confidence_raw is not None:
+        try:
+            confidence = float(confidence_raw)
+        except (TypeError, ValueError):
+            confidence = None
+
+    zones = tuple(str(z) for z in (inner.get("zones") or ()) if z)
+    objects = tuple(str(o) for o in (inner.get("objects") or ()) if o)
+    detections = [str(d) for d in (inner.get("detections") or ()) if d]
+    event_id = detections[0] if detections else ""
+
+    return ReviewEvent(
+        review_id=review_id,
+        camera=camera,
+        event_type=event_type,
+        threat_level=threat_level,
+        title=str(metadata.get("title") or "").strip(),
+        short_summary=str(metadata.get("shortSummary") or "").strip(),
+        scene=str(metadata.get("scene") or "").strip(),
+        confidence=confidence,
+        zones=zones,
+        objects=objects,
+        event_id=event_id,
+        severity=str(data.get("severity") or "alert").strip().lower(),
+    )
+
+
+def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | None:
+    """Parse a Frigate `frigate/events` JSON message."""
+    try:
+        payload = json.loads(raw_payload)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    raw_type = str(payload.get("type") or "").strip().lower()
+    if raw_type not in {"new", "update", "end"}:
+        return None
+    event_type: Literal["new", "update", "end"] = raw_type  # type: ignore[assignment]
+
+    data = payload.get("after") or payload.get("before") or {}
+    if not isinstance(data, dict):
+        return None
+    event_id = str(data.get("id") or "").strip()
+    camera = str(data.get("camera") or "").strip()
+    label = str(data.get("label") or "").strip()
+    if not event_id or not camera or not label:
+        return None
+
+    zones = tuple(
+        str(z) for z in (data.get("current_zones") or data.get("entered_zones") or ()) if z
+    )
+
+    start_time = data.get("start_time")
+    frame_time = data.get("frame_time")
+    dwell_seconds = 0.0
+    try:
+        if start_time is not None and frame_time is not None:
+            dwell_seconds = max(0.0, float(frame_time) - float(start_time))
+    except (TypeError, ValueError):
+        dwell_seconds = 0.0
+
+    sub_label = data.get("sub_label")
+    recognized_face: str | None = None
+    if isinstance(sub_label, list) and sub_label:
+        recognized_face = str(sub_label[0]).strip() or None
+    elif isinstance(sub_label, str) and sub_label.strip():
+        recognized_face = sub_label.strip()
+
+    plate_raw = data.get("recognized_license_plate")
+    license_plate: str | None = None
+    if isinstance(plate_raw, list) and plate_raw:
+        license_plate = str(plate_raw[0]).strip() or None
+    elif isinstance(plate_raw, str) and plate_raw.strip():
+        license_plate = plate_raw.strip()
+
+    return PersonEvent(
+        event_id=event_id,
+        camera=camera,
+        event_type=event_type,
+        label=label,
+        zones=zones,
+        dwell_seconds=dwell_seconds,
+        recognized_face=recognized_face,
+        license_plate=license_plate,
+    )
+
+
+class FrigateMqttConsumer:
+    """Async bridge over paho-mqtt subscribing to frigate/reviews and frigate/events."""
+
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int = 1883,
+        username: str = "",
+        password: str = "",
+        client_id: str = "home-perimeter-agent",
+        on_review: ReviewCallback | None = None,
+        on_event: PersonCallback | None = None,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._username = username
+        self._password = password
+        self._client_id = client_id
+        self._on_review = on_review
+        self._on_event = on_event
+        self._client: mqtt.Client | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._connected = False
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        if not self._host:
+            LOGGER.warning("MQTT consumer disabled (MQTT_HOST unset)")
+            return
+        self._loop = loop
+        client = mqtt.Client(
+            callback_api_version=CallbackAPIVersion.VERSION2,
+            client_id=self._client_id,
+        )
+        if self._username:
+            client.username_pw_set(self._username, self._password or None)
+        client.on_connect = self._handle_connect
+        client.on_disconnect = self._handle_disconnect
+        client.on_message = self._handle_message
+        client.reconnect_delay_set(min_delay=1, max_delay=60)
+        client.connect_async(self._host, self._port, keepalive=60)
+        client.loop_start()
+        self._client = client
+
+    def stop(self) -> None:
+        if self._client is not None:
+            self._client.loop_stop()
+            self._client.disconnect()
+            self._client = None
+        self._connected = False
+
+    def publish(self, topic: str, payload: str, *, retain: bool = False, qos: int = 0) -> None:
+        if self._client is None:
+            return
+        self._client.publish(topic, payload, qos=qos, retain=retain)
+
+    def _handle_connect(
+        self,
+        client: mqtt.Client,
+        _userdata: Any,
+        _flags: Any,
+        reason_code: Any,
+        _properties: Any,
+    ) -> None:
+        self._connected = reason_code == 0
+        if self._connected:
+            client.subscribe("frigate/reviews")
+            client.subscribe("frigate/events")
+            LOGGER.info(
+                "Connected to MQTT %s:%d and subscribed to Frigate topics", self._host, self._port
+            )
+        else:
+            LOGGER.warning("MQTT connect failed: reason=%s", reason_code)
+
+    def _handle_disconnect(
+        self,
+        _client: mqtt.Client,
+        _userdata: Any,
+        _flags: Any,
+        _reason_code: Any,
+        _properties: Any,
+    ) -> None:
+        self._connected = False
+
+    def _handle_message(self, _client: mqtt.Client, _userdata: Any, msg: mqtt.MQTTMessage) -> None:
+        if self._loop is None:
+            return
+        topic = msg.topic
+        if topic == "frigate/reviews" and self._on_review is not None:
+            review = parse_review_payload(msg.payload)
+            if review is not None:
+                asyncio.run_coroutine_threadsafe(self._on_review(review), self._loop)
+        elif topic == "frigate/events" and self._on_event is not None:
+            event = parse_event_payload(msg.payload)
+            if event is not None:
+                asyncio.run_coroutine_threadsafe(self._on_event(event), self._loop)
