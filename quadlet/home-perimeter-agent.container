@@ -21,7 +21,7 @@ NoNewPrivileges=true
 ReadOnly=true
 Tmpfs=/tmp:rw,noexec,nosuid,size=64m
 LogDriver=journald
-HealthCmd=python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/healthz', timeout=5).read()"
+HealthCmd=python -m home_perimeter_agent.healthcheck http://127.0.0.1:8191/healthz
 HealthInterval=30s
 HealthTimeout=10s
 HealthRetries=3
