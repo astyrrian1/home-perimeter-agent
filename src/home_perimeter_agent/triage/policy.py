@@ -689,7 +689,11 @@ def evaluate_audio_anomaly(
                 required_toggle="audio_sentinel_enabled",
             )
         )
-    if snapshot.toggles.can_control_lights() and cam.exterior_light_entity:
+    if (
+        snapshot.toggles.can_control_lights()
+        and snapshot.is_quiet_hours
+        and cam.exterior_light_entity
+    ):
         actions.append(
             LightAction(
                 entity_ids=(cam.exterior_light_entity,),

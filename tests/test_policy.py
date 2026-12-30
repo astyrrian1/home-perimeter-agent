@@ -840,3 +840,84 @@ def test_default_config_path_aligned_and_missing_raises(tmp_path: Path) -> None:
     assert Settings(_env_file=None).perimeter_config_path == Path("config/perimeter.yaml")  # type: ignore[call-arg]
     with pytest.raises(FileNotFoundError, match="PERIMETER_CONFIG_PATH"):
         load_perimeter_config(tmp_path / "missing.yaml")
+
+
+def _always_on_backyard_cfg(cfg: PerimeterConfig) -> PerimeterConfig:
+    cam = cfg.cameras["backyard"]
+    updated_cam = cam.model_copy(
+        update={
+            "exterior_light_entity": cam.exterior_light_entity or "light.exterior_backyard",
+            "audio": cam.audio.model_copy(update={"enabled": True, "always_on": True}),
+        }
+    )
+    return cfg.model_copy(update={"cameras": {**cfg.cameras, "backyard": updated_cam}})
+
+
+@pytest.mark.parametrize(
+    ("alarm_state", "quiet_hours"),
+    [
+        ("disarmed", "off"),
+        ("armed_away", "off"),
+        ("disarmed", None),
+        ("disarmed", "unknown"),
+        ("disarmed", "unavailable"),
+    ],
+)
+def test_always_on_audio_anomaly_never_triggers_lights_outside_quiet_hours(
+    cfg: PerimeterConfig, alarm_state: str, quiet_hours: str | None
+) -> None:
+    test_cfg = _always_on_backyard_cfg(cfg)
+    snap = _daytime_clear_snapshot(alarm_state=alarm_state, quiet_hours=quiet_hours)
+    event = AudioAnomalyEvent(
+        camera="backyard",
+        transcript="check the side gate",
+        duration_ms=1400,
+        vad_peak=0.9,
+        timestamp_iso="2026-12-30T16:00:00+00:00",
+    )
+    decision = evaluate_audio_anomaly(event, snap, test_cfg)
+    assert any(isinstance(a, NotifyAction) for a in decision.actions)
+    assert not any(isinstance(a, LightAction) for a in decision.actions)
+
+
+def test_always_on_audio_anomaly_triggers_notify_and_light_during_quiet_hours(
+    cfg: PerimeterConfig,
+) -> None:
+    test_cfg = _always_on_backyard_cfg(cfg)
+    snap = _daytime_clear_snapshot(alarm_state="disarmed", quiet_hours="on")
+    event = AudioAnomalyEvent(
+        camera="backyard",
+        transcript="check the side gate",
+        duration_ms=1400,
+        vad_peak=0.9,
+        timestamp_iso="2026-12-30T03:00:00+00:00",
+    )
+    decision = evaluate_audio_anomaly(event, snap, test_cfg)
+    assert any(isinstance(a, NotifyAction) for a in decision.actions)
+    assert any(isinstance(a, LightAction) for a in decision.actions)
+
+
+def test_daytime_audio_anomaly_with_notify_off_suppresses_without_lighting(
+    cfg: PerimeterConfig,
+) -> None:
+    test_cfg = _always_on_backyard_cfg(cfg)
+    toggles = PolicyToggles(
+        notifications_enabled="off",
+        garage_voice_enabled="on",
+        front_yard_announce_enabled="on",
+        delivery_announce_enabled="on",
+        lighting_enabled="on",
+        audio_sentinel_enabled="on",
+    )
+    snap = _daytime_clear_snapshot(alarm_state="disarmed", quiet_hours="off", toggles=toggles)
+    event = AudioAnomalyEvent(
+        camera="backyard",
+        transcript="check the side gate",
+        duration_ms=1400,
+        vad_peak=0.9,
+        timestamp_iso="2026-12-30T16:00:00+00:00",
+    )
+    decision = evaluate_audio_anomaly(event, snap, test_cfg)
+    assert decision.actions == ()
+    assert decision.suppressed is True
+    assert decision.reason == "audio_downstream_toggles_off"
