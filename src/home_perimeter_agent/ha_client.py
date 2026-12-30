@@ -227,7 +227,9 @@ class HomeAssistantClient:
                 await dispatch_task
 
     async def _run_single_ws_session(self, stop_event: asyncio.Event) -> None:
-        async with websockets.connect(self._ws_url, ping_interval=30, ping_timeout=10) as ws:
+        async with websockets.connect(
+            self._ws_url, ping_interval=30, ping_timeout=10, max_size=16 * 1024 * 1024
+        ) as ws:
             hello = json.loads(await ws.recv())
             if hello.get("type") != "auth_required":
                 raise RuntimeError(f"Unexpected HA WS greeting: {hello.get('type')}")
