@@ -4,6 +4,7 @@ import hashlib
 import logging
 import math
 import os
+import threading
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,49 @@ from typing import Any, Literal, Protocol
 import numpy as np
 
 LOGGER = logging.getLogger(__name__)
+
+_SESSION_CACHE_LOCK = threading.Lock()
+_SHARED_SESSIONS: dict[tuple[Path, str, bool], Any] = {}
+
+
+def _get_or_create_ort_session(
+    path: Path,
+    *,
+    verify_sha256: bool,
+    expected_sha256: str,
+) -> Any:
+    resolved = path.resolve()
+    key = (resolved, expected_sha256, verify_sha256)
+    with _SESSION_CACHE_LOCK:
+        cached = _SHARED_SESSIONS.get(key)
+        if cached is not None:
+            return cached
+        if not resolved.is_file():
+            raise FileNotFoundError(
+                f"Silero VAD v5 ONNX model not found at {resolved}. "
+                "Download from https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+            )
+        if verify_sha256:
+            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            if digest != expected_sha256:
+                raise ValueError(
+                    f"Silero VAD v5 SHA256 mismatch: expected {expected_sha256}, got {digest}"
+                )
+
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.log_severity_level = 3
+        session = ort.InferenceSession(
+            str(resolved),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        _SHARED_SESSIONS[key] = session
+        return session
+
 
 SILERO_VAD_SHA256 = "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f"
 SILERO_SAMPLE_RATE = 16000
@@ -54,29 +98,11 @@ class SileroVadGate:
         expected_sha256: str = SILERO_VAD_SHA256,
     ) -> None:
         path = resolve_silero_model_path(model_path)
-        if not path.is_file():
-            raise FileNotFoundError(
-                f"Silero VAD v5 ONNX model not found at {path}. "
-                "Download from https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
-            )
-        if verify_sha256:
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            if digest != expected_sha256:
-                raise ValueError(
-                    f"Silero VAD v5 SHA256 mismatch: expected {expected_sha256}, got {digest}"
-                )
-
-        import onnxruntime as ort
-
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 1
-        opts.inter_op_num_threads = 1
-        opts.log_severity_level = 3
         self.model_path = path
-        self._session: Any = ort.InferenceSession(
-            str(path),
-            sess_options=opts,
-            providers=["CPUExecutionProvider"],
+        self._session: Any = _get_or_create_ort_session(
+            path,
+            verify_sha256=verify_sha256,
+            expected_sha256=expected_sha256,
         )
         self._sr = np.array(SILERO_SAMPLE_RATE, dtype=np.int64)
         self._state = np.zeros((2, 1, 128), dtype=np.float32)

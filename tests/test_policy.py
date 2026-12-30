@@ -4,8 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from home_perimeter_agent.ha_client import EntityStateStore
-from home_perimeter_agent.settings import PerimeterConfig, load_perimeter_config
+from home_perimeter_agent.ha_client import EntityStateStore, HomeAssistantClient
+from home_perimeter_agent.main import BoundedTtlDedupe, PerimeterSupervisor
+from home_perimeter_agent.settings import PerimeterConfig, Settings, load_perimeter_config
 from home_perimeter_agent.triage.mqtt_consumer import parse_event_payload, parse_review_payload
 from home_perimeter_agent.triage.notifier import PerimeterNotifier
 from home_perimeter_agent.triage.policy import (
@@ -109,6 +110,16 @@ def test_all_toggles_off_produces_zero_actions_everywhere(cfg: PerimeterConfig) 
                     dwell_seconds=10.0,
                 )
                 assert evaluate_person_event(person, snap, cfg).actions == ()
+
+            for arrival_label in ("car", "amazon"):
+                arrival = PersonEvent(
+                    event_id=f"evt-arr-{arrival_label}",
+                    camera="garage_side",
+                    event_type="new",
+                    label=arrival_label,
+                    zones=("Driveway_Area",),
+                )
+                assert evaluate_person_event(arrival, snap, cfg).actions == ()
 
             audio = AudioAnomalyEvent(
                 camera="backyard",
@@ -468,3 +479,139 @@ async def test_notifier_dedupes_and_formats_urls(cfg: PerimeterConfig) -> None:
     assert calls[0][3] is not None
     assert calls[0][3]["image"] == "/api/frigate/notifications/evt-123/snapshot.jpg"
     assert "Clip: /api/frigate/notifications/evt-123/clip.mp4" in calls[1][2]
+
+
+def test_review_empty_zones_fails_closed_and_end_ignored(cfg: PerimeterConfig) -> None:
+    night_snap = _daytime_clear_snapshot(alarm_state="armed_night", quiet_hours="on")
+
+    empty_zones_l1 = ReviewEvent(
+        review_id="r-empty",
+        camera="garage",
+        event_type="new",
+        threat_level=1,
+        zones=(),
+        event_id="e-empty",
+    )
+    assert evaluate_review(empty_zones_l1, night_snap, cfg).suppressed
+
+    end_l1 = ReviewEvent(
+        review_id="r-end1",
+        camera="garage",
+        event_type="end",
+        threat_level=1,
+        zones=("Driveway_Parking",),
+        event_id="e-end1",
+    )
+    assert evaluate_review(end_l1, night_snap, cfg).suppressed
+
+    end_l2 = ReviewEvent(
+        review_id="r-end2",
+        camera="garage",
+        event_type="end",
+        threat_level=2,
+        zones=("Driveway_Parking",),
+        event_id="e-end2",
+    )
+    assert evaluate_review(end_l2, night_snap, cfg).suppressed
+
+
+def test_review_dedupe_allows_l1_to_l2_escalation() -> None:
+    dedupe = BoundedTtlDedupe(ttl_seconds=60.0, max_entries=16)
+    assert dedupe.seen_or_mark(("review", "rev-1", "1")) is False
+    assert dedupe.seen_or_mark(("review", "rev-1", "1")) is True
+    # Escalation from L1 -> L2 is not suppressed
+    assert dedupe.seen_or_mark(("review", "rev-1", "2")) is False
+    assert dedupe.seen_or_mark(("review", "rev-1", "2")) is True
+
+
+async def test_ha_client_disconnect_clears_hydrated_and_states(cfg: PerimeterConfig) -> None:
+    client = HomeAssistantClient(
+        "http://192.0.2.10:8123",
+        "dummy-token",
+        watched_entities=cfg.house.watched_entities(),
+    )
+    client._connected = True
+    await client.handle_ws_message(
+        {
+            "id": 1,
+            "type": "result",
+            "success": True,
+            "result": [
+                {"entity_id": cfg.house.alarm_entity, "state": "disarmed"},
+                {"entity_id": cfg.house.toggles.garage_voice_enabled, "state": "on"},
+            ],
+        },
+        states_req_id=1,
+    )
+    assert client.hydrated is True
+    assert client.get_state(cfg.house.alarm_entity) == "disarmed"
+
+    client._mark_disconnected()
+    assert client.connected is False
+    assert client.hydrated is False
+    assert client.get_state(cfg.house.alarm_entity) is None
+    assert client.store.states == {}
+
+
+async def test_supervisor_audio_anomaly_off_state_suppresses_mqtt_publish(
+    cfg: PerimeterConfig,
+) -> None:
+    published: list[tuple[str, str]] = []
+    supervisor = PerimeterSupervisor(Settings(ha_url="", mqtt_host=""), cfg)
+    supervisor.mqtt.publish = lambda topic, payload, **_kw: published.append((topic, payload))  # type: ignore[method-assign]
+
+    # Toggles OFF (default empty store) -> zero MQTT publishes, zero anomaly count
+    event = AudioAnomalyEvent(
+        camera="backyard",
+        transcript="check that gate",
+        duration_ms=1400,
+        vad_peak=0.91,
+        timestamp_iso="2026-12-30T02:14:00+00:00",
+    )
+    await supervisor._on_audio_anomaly(event)
+    assert published == []
+    assert supervisor.metrics.audio_anomalies == 0
+    assert supervisor.metrics.actions_suppressed == 1
+    await supervisor.voice_client.aclose()
+    await supervisor.stt_client.aclose()
+    await supervisor.ha_client.aclose()
+
+
+async def test_supervisor_review_dedupe_and_escalation(cfg: PerimeterConfig) -> None:
+    supervisor = PerimeterSupervisor(Settings(ha_url="", mqtt_host=""), cfg)
+    executed: list[tuple[object, ...]] = []
+
+    async def fake_execute(actions):
+        executed.append(actions)
+
+    supervisor._execute_actions_locked = fake_execute  # type: ignore[method-assign]
+    supervisor.ha_client.store.update(cfg.house.alarm_entity, "armed_night")
+    supervisor.ha_client.store.update(cfg.house.quiet_hours_entity, "on")
+    supervisor.ha_client.store.update(cfg.house.toggles.notifications_enabled, "on")
+
+    rev_l1 = ReviewEvent(
+        review_id="rev-esc",
+        camera="garage",
+        event_type="new",
+        threat_level=1,
+        zones=("Driveway_Parking",),
+        event_id="ev-esc",
+    )
+    await supervisor._on_review(rev_l1)
+    await supervisor._on_review(rev_l1)  # duplicate L1 suppressed
+    assert len(executed) == 1
+
+    rev_l2 = ReviewEvent(
+        review_id="rev-esc",
+        camera="garage",
+        event_type="update",
+        threat_level=2,
+        zones=("Driveway_Parking",),
+        event_id="ev-esc",
+    )
+    await supervisor._on_review(rev_l2)  # L1 -> L2 allowed
+    assert len(executed) == 2
+
+    await supervisor.voice_client.aclose()
+    await supervisor.stt_client.aclose()
+    await supervisor.ha_client.aclose()

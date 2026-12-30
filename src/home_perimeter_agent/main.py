@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import uvicorn
@@ -43,6 +44,36 @@ from .voice_agent_client import VoiceAgentClient
 
 LOGGER = logging.getLogger(__name__)
 
+_DEFAULT_DEDUPE_TTL_SECONDS = 300.0
+_MAX_DEDUPE_ENTRIES = 1024
+
+
+class BoundedTtlDedupe:
+    """Bounded TTL cache preventing repeated review/event action re-triggers."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = _DEFAULT_DEDUPE_TTL_SECONDS,
+        max_entries: int = _MAX_DEDUPE_ENTRIES,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_entries = max_entries
+        self._seen: dict[tuple[str, ...], float] = {}
+
+    def seen_or_mark(self, key: tuple[str, ...]) -> bool:
+        now = time.monotonic()
+        expired = [k for k, ts in self._seen.items() if (now - ts) >= self._ttl_seconds]
+        for k in expired:
+            self._seen.pop(k, None)
+        if key in self._seen:
+            return True
+        if len(self._seen) >= self._max_entries:
+            oldest = min(self._seen, key=lambda k: self._seen[k])
+            self._seen.pop(oldest, None)
+        self._seen[key] = now
+        return False
+
 
 @dataclass
 class AgentMetrics:
@@ -52,7 +83,6 @@ class AgentMetrics:
     actions_executed: int = 0
     actions_suppressed: int = 0
     errors: int = 0
-    extra: dict[str, int] = field(default_factory=dict)
 
     def render_prometheus(self, *, ha_connected: bool, mqtt_connected: bool) -> str:
         lines = [
@@ -74,6 +104,9 @@ class AgentMetrics:
             "# HELP perimeter_actions_executed_total Total policy actions executed.",
             "# TYPE perimeter_actions_executed_total counter",
             f"perimeter_actions_executed_total {self.actions_executed}",
+            "# HELP perimeter_actions_suppressed_total Total policy decisions suppressed.",
+            "# TYPE perimeter_actions_suppressed_total counter",
+            f"perimeter_actions_suppressed_total {self.actions_suppressed}",
             "# HELP perimeter_errors_total Total runtime errors.",
             "# TYPE perimeter_errors_total counter",
             f"perimeter_errors_total {self.errors}",
@@ -90,6 +123,8 @@ class PerimeterSupervisor:
         self.metrics = AgentMetrics()
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
+        self._session_lock = asyncio.Lock()
+        self._action_dedupe = BoundedTtlDedupe()
         self._active_session_id: str | None = None
         self._active_voice_zone: str | None = None
         self._last_arrival_context: str = ""
@@ -116,6 +151,7 @@ class PerimeterSupervisor:
             client_id=settings.mqtt_client_id,
             on_review=self._on_review,
             on_event=self._on_person_event,
+            on_connect=self._on_mqtt_connect,
         )
         self.audio_publisher = AudioMqttPublisher(
             self.mqtt.publish,
@@ -134,6 +170,26 @@ class PerimeterSupervisor:
     def snapshot(self) -> HouseSnapshot:
         return HouseSnapshot.from_store(self.ha_client.store, self.cfg)
 
+    def _on_mqtt_connect(self) -> None:
+        """Publish HA MQTT Discovery after initial connect and on every broker reconnect."""
+        for cam_id, cam_cfg in self.cfg.cameras.items():
+            if cam_cfg.audio.enabled:
+                self.audio_publisher.publish_discovery(cam_id, cam_cfg.display_name)
+
+    async def _reconcile_active_session(self) -> None:
+        """Reconcile cached local session state against home-voice-agent GET /v1/zones."""
+        try:
+            zones = await self.voice_client.get_zones(use_cache=False)
+        except Exception:
+            LOGGER.debug("Unable to reconcile active session with /v1/zones", exc_info=True)
+            return
+        if not zones.active_session_id or (
+            self._active_session_id is not None
+            and zones.active_session_id != self._active_session_id
+        ):
+            self._active_session_id = None
+            self._active_voice_zone = None
+
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self._stop_event.clear()
@@ -147,7 +203,6 @@ class PerimeterSupervisor:
             if vad_gate is None:
                 LOGGER.warning("Skipping audio worker for %s (Silero VAD unavailable)", cam_id)
                 continue
-            self.audio_publisher.publish_discovery(cam_id, cam_cfg.display_name)
             worker = CameraAudioStreamWorker(
                 camera=cam_id,
                 cam_cfg=cam_cfg,
@@ -190,43 +245,80 @@ class PerimeterSupervisor:
             LOGGER.debug("Failed syncing house_state to home-voice-agent", exc_info=True)
 
         if entity_id == self.cfg.house.garage_door_entity:
-            decision = evaluate_garage_door_change(
-                new_state,
-                active_session_id=self._active_session_id,
-                active_voice_zone=self._active_voice_zone,
-            )
-            await self._execute_actions(decision.actions)
+            async with self._session_lock:
+                decision = evaluate_garage_door_change(
+                    new_state,
+                    active_session_id=self._active_session_id,
+                    active_voice_zone=self._active_voice_zone,
+                )
+                await self._execute_actions_locked(decision.actions)
 
     async def _on_review(self, event: ReviewEvent) -> None:
         self.metrics.reviews_received += 1
         decision = evaluate_review(event, self.snapshot(), self.cfg)
-        if decision.suppressed:
+        if decision.suppressed or not decision.actions:
             self.metrics.actions_suppressed += 1
+            return
+        # Dedupe repeated updates at the same (review_id, threat_level) while allowing L1->L2 escalation.
+        if self._action_dedupe.seen_or_mark(("review", event.review_id, str(event.threat_level))):
+            self.metrics.actions_suppressed += 1
+            return
         await self._execute_actions(decision.actions)
 
     async def _on_person_event(self, event: PersonEvent) -> None:
         self.metrics.events_received += 1
-        decision = evaluate_person_event(
-            event,
-            self.snapshot(),
-            self.cfg,
-            active_session_id=self._active_session_id,
-            active_voice_zone=self._active_voice_zone,
-            arrival_context=self._last_arrival_context,
-        )
-        if decision.suppressed:
-            self.metrics.actions_suppressed += 1
-        await self._execute_actions(decision.actions)
+        async with self._session_lock:
+            if event.event_type != "end" and self._active_session_id is not None:
+                await self._reconcile_active_session()
+            decision = evaluate_person_event(
+                event,
+                self.snapshot(),
+                self.cfg,
+                active_session_id=self._active_session_id,
+                active_voice_zone=self._active_voice_zone,
+                arrival_context=self._last_arrival_context,
+            )
+            if decision.suppressed or not decision.actions:
+                self.metrics.actions_suppressed += 1
+                return
+            filtered: list[PolicyAction] = []
+            for action in decision.actions:
+                if isinstance(action, StopVoiceSessionAction):
+                    filtered.append(action)
+                    continue
+                dedupe_key = ("event", event.event_id, type(action).__name__)
+                if self._action_dedupe.seen_or_mark(dedupe_key):
+                    self.metrics.actions_suppressed += 1
+                    continue
+                filtered.append(action)
+            if filtered:
+                await self._execute_actions_locked(tuple(filtered))
 
     async def _on_audio_anomaly(self, event: AudioAnomalyEvent) -> None:
+        snap = self.snapshot()
+        cam = self.cfg.cameras.get(event.camera)
+        if cam is None or not snap.toggles.can_audio_sentinel():
+            self.metrics.actions_suppressed += 1
+            return
+        if not (snap.is_secure_or_quiet or cam.audio.always_on):
+            self.metrics.actions_suppressed += 1
+            return
+        if await self.voice_client.is_duplex_active():
+            self.metrics.actions_suppressed += 1
+            return
+
         self.metrics.audio_anomalies += 1
         self.audio_publisher.publish_anomaly(event)
-        decision = evaluate_audio_anomaly(event, self.snapshot(), self.cfg)
+        decision = evaluate_audio_anomaly(event, snap, self.cfg)
         if decision.suppressed:
             self.metrics.actions_suppressed += 1
         await self._execute_actions(decision.actions)
 
     async def _execute_actions(self, actions: tuple[PolicyAction, ...]) -> None:
+        async with self._session_lock:
+            await self._execute_actions_locked(actions)
+
+    async def _execute_actions_locked(self, actions: tuple[PolicyAction, ...]) -> None:
         for action in actions:
             try:
                 if isinstance(action, SetContextAction):
@@ -239,7 +331,6 @@ class PerimeterSupervisor:
                     resp = await self.voice_client.start_session(
                         zone_id=action.zone_id,
                         event_id=action.event_id,
-                        source=action.source,
                         trigger_reason=action.trigger_reason,
                         context=action.context,
                     )

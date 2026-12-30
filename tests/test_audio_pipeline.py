@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+import threading
 from pathlib import Path
 
 import httpx
 import numpy as np
 import pytest
+from pydantic import ValidationError
 
 from home_perimeter_agent.audio_sentinel.dsp import ButterworthHighPass2
 from home_perimeter_agent.audio_sentinel.mqtt_publisher import AudioMqttPublisher
+from home_perimeter_agent.audio_sentinel.stream_worker import CameraAudioStreamWorker
 from home_perimeter_agent.audio_sentinel.stt_client import (
     GraniteSttClient,
     clean_stt_transcript,
@@ -22,7 +26,9 @@ from home_perimeter_agent.audio_sentinel.vad import (
     SILERO_WINDOW_SAMPLES,
     SileroVadGate,
     SpeechSegmenter,
+    try_create_silero_vad_gate,
 )
+from home_perimeter_agent.settings import AudioSentinelConfig, CameraAudioConfig, CameraConfig
 from home_perimeter_agent.triage.policy import AudioAnomalyEvent
 
 ASSET_PATH = Path(__file__).resolve().parents[1] / "assets" / "silero_vad_v5.onnx"
@@ -144,6 +150,7 @@ def test_silero_vad_v5_onnx_loads_and_scores_silence() -> None:
         ("check that gate", True, "check that gate"),
         ("<|en|> I'm here.", True, "I'm here."),
         ("who is there", True, "who is there"),
+        ("call 911", True, "call 911"),
     ],
 )
 def test_granite_token_stripping_and_word_gate(
@@ -218,3 +225,127 @@ def test_audio_mqtt_publisher_discovery_and_event() -> None:
     assert published[1][0] == "perimeter/audio/backyard"
     body = json.loads(published[1][1])
     assert body["transcript"] == "check that gate"
+
+
+def test_silero_missing_asset_fallback_and_shared_session(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist.onnx"
+    assert try_create_silero_vad_gate(model_path=missing) is None
+
+    if not ASSET_PATH.is_file():
+        pytest.skip("silero_vad_v5.onnx asset absent")
+    gate1 = SileroVadGate(model_path=ASSET_PATH)
+    gate2 = SileroVadGate(model_path=ASSET_PATH)
+    assert gate1._session is gate2._session
+    assert gate1._state is not gate2._state
+
+
+def test_reconnect_bounds_validation() -> None:
+    with pytest.raises(ValidationError):
+        AudioSentinelConfig(reconnect_initial_seconds=10.0, reconnect_max_seconds=2.0)
+
+
+async def test_granite_stt_http_error_and_recheck_inside_semaphore() -> None:
+    def failing_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="service unavailable")
+
+    err_client = GraniteSttClient(
+        "http://127.0.0.1:13320",
+        transport=httpx.MockTransport(failing_handler),
+    )
+    res = await err_client.transcribe_and_gate(b"\x00\x00" * 1600)
+    assert res.accepted is False
+    assert res.reason == "stt_error"
+    await err_client.aclose()
+
+    # Busy check flips True after semaphore acquisition -> still yields without POST
+    checks = 0
+    post_count = 0
+
+    async def flip_busy() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 2
+
+    def ok_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal post_count
+        post_count += 1
+        return httpx.Response(200, json={"text": "hello world"})
+
+    recheck_client = GraniteSttClient(
+        "http://127.0.0.1:13320",
+        doorbell_busy_check=flip_busy,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    y_res = await recheck_client.transcribe_and_gate(b"\x00\x00" * 1600)
+    assert y_res.accepted is False
+    assert y_res.reason == "deferred_doorbell_active"
+    assert checks == 2
+    assert post_count == 0
+    await recheck_client.aclose()
+
+
+async def test_stream_worker_bounded_queue_drop_backoff_and_clean_stop() -> None:
+    class ZeroVad:
+        def reset(self) -> None:
+            pass
+
+        def speech_probability(self, _pcm: bytes) -> float:
+            return 0.0
+
+    anomalies: list[AudioAnomalyEvent] = []
+
+    async def on_anomaly(ev: AudioAnomalyEvent) -> None:
+        anomalies.append(ev)
+
+    worker = CameraAudioStreamWorker(
+        camera="backyard",
+        cam_cfg=CameraConfig(
+            display_name="Backyard",
+            audio=CameraAudioConfig(
+                enabled=True, always_on=True, rtsp_url="rtsp://198.51.100.10/a"
+            ),
+        ),
+        audio_cfg=AudioSentinelConfig(
+            reconnect_initial_seconds=0.05,
+            reconnect_max_seconds=0.2,
+        ),
+        vad_gate=ZeroVad(),
+        stt_client=GraniteSttClient("http://127.0.0.1:13320"),
+        is_window_active=lambda: True,
+        on_anomaly=on_anomaly,
+        queue_maxsize=2,
+    )
+
+    # Bounded queue drop counter works and EOF sentinel never deadlocks when full
+    q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=2)
+    worker._enqueue_frame(q, b"a")
+    worker._enqueue_frame(q, b"b")
+    worker._enqueue_frame(q, b"c")
+    assert worker.dropped_frames == 1
+    worker._enqueue_frame(q, None)
+    assert q.get_nowait() == b"b"
+    assert q.get_nowait() is None
+
+    # Immediate reader failure must not reset backoff and stops cleanly on stop_event
+    seen_stops: list[threading.Event] = []
+
+    def fake_reader(
+        _rtsp_url: str,
+        session_stop: threading.Event,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue[bytes | None],
+    ) -> None:
+        seen_stops.append(session_stop)
+        worker.stream_errors += 1
+        loop.call_soon_threadsafe(worker._enqueue_frame, queue, None)
+
+    worker._read_rtsp_blocking = fake_reader  # type: ignore[method-assign]
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(worker.run(stop_event))
+    await asyncio.sleep(0.18)
+    stop_event.set()
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert len(seen_stops) >= 2
+    assert all(ev.is_set() for ev in seen_stops)
+    await worker._stt.aclose()

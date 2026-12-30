@@ -19,8 +19,15 @@ class PerimeterNotifier:
         self._cfg = cfg
         self._last_sent: dict[str, tuple[float, str]] = {}
 
+    def _prune_expired(self, now: float) -> None:
+        max_age = max(self._cfg.dedupe_window_seconds, 15.0)
+        expired = [tag for tag, (ts, _) in self._last_sent.items() if (now - ts) >= max_age]
+        for tag in expired:
+            self._last_sent.pop(tag, None)
+
     def _is_duplicate(self, action: NotifyAction) -> bool:
         now = time.monotonic()
+        self._prune_expired(now)
         # Critical alerts always bypass suppression if message changed; same tag+priority deduped.
         if action.priority == "critical":
             prev = self._last_sent.get(action.tag)

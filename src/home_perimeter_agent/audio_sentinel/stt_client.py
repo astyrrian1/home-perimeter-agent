@@ -16,7 +16,7 @@ MAX_STT_BYTES_16K = 16000 * 2 * 30
 
 _THOUGHT_BLOCK_RE = re.compile(r"<\|channel>thought.*?<channel\|>", re.DOTALL)
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|]{1,48}\|>|<(?:/?)(?:nospeech|s|unk|pad|bos|eos)>")
-_WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*")
+_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*")
 _FILLER_WORDS = frozenset(
     {
         "uh",
@@ -157,14 +157,35 @@ class GraniteSttClient:
 
         body, content_type = encode_pcm_multipart(self._model_id, pcm16_16k)
         async with self._semaphore:
+            # Re-check after acquiring semaphore in case a doorbell turn started while queued.
+            if self._doorbell_busy_check is not None and await self._doorbell_busy_check():
+                return TranscriptionResult(
+                    accepted=False,
+                    transcript="",
+                    raw_text="",
+                    words=(),
+                    latency_ms=0.0,
+                    reason="deferred_doorbell_active",
+                )
             t0 = time.perf_counter()
-            resp = await self._get_client().post(
-                "/v1/audio/transcriptions",
-                content=body,
-                headers={"Content-Type": content_type},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
+            try:
+                resp = await self._get_client().post(
+                    "/v1/audio/transcriptions",
+                    content=body,
+                    headers={"Content-Type": content_type},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+            except (httpx.HTTPError, ValueError) as exc:
+                LOGGER.warning("Granite STT request failed: %s", exc)
+                return TranscriptionResult(
+                    accepted=False,
+                    transcript="",
+                    raw_text="",
+                    words=(),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    reason="stt_error",
+                )
             latency_ms = (time.perf_counter() - t0) * 1000.0
 
         raw_text = str(payload.get("text") or "")

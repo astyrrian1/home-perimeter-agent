@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -97,6 +97,12 @@ class AudioSentinelConfig(BaseModel):
     ha_discovery_prefix: str = "homeassistant"
     reconnect_initial_seconds: float = Field(default=1.0, gt=0.0)
     reconnect_max_seconds: float = Field(default=60.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_reconnect_bounds(self) -> AudioSentinelConfig:
+        if self.reconnect_max_seconds < self.reconnect_initial_seconds:
+            raise ValueError("reconnect_max_seconds must be >= reconnect_initial_seconds")
+        return self
 
 
 class CameraAudioConfig(BaseModel):

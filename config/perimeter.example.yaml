@@ -113,7 +113,7 @@ cameras:
       always_on: false
       rtsp_url: rtsp://198.51.100.10:8554/garage_side_sub1
 
-  side_round_room:
+  side_yard:
     display_name: Side Yard
     has_speaker: false
     spillover_zone: front_yard_side
@@ -123,7 +123,7 @@ cameras:
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/side_round_room_sub1
+      rtsp_url: rtsp://198.51.100.10:8554/side_yard_sub1
 
   backyard:
     display_name: Backyard

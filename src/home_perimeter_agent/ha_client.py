@@ -80,6 +80,9 @@ class EntityStateStore:
         self.states[entity_id] = str(new_state)
         return old_state != str(new_state), old_state
 
+    def clear(self) -> None:
+        self.states.clear()
+
     def get(self, entity_id: str | None) -> str | None:
         if not entity_id:
             return None
@@ -104,6 +107,7 @@ class HomeAssistantClient:
         timeout_seconds: float = 10.0,
         reconnect_initial_seconds: float = 1.0,
         reconnect_max_seconds: float = 60.0,
+        dispatch_queue_size: int = 128,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -119,6 +123,10 @@ class HomeAssistantClient:
         self._connected = False
         self._hydrated = False
         self._msg_id = 1
+        self._dispatch_queue: asyncio.Queue[tuple[str, str | None, str | None]] = asyncio.Queue(
+            maxsize=dispatch_queue_size
+        )
+        self._dispatch_dropped = 0
 
     @property
     def connected(self) -> bool:
@@ -129,11 +137,21 @@ class HomeAssistantClient:
         return self._hydrated
 
     @property
+    def dispatch_dropped(self) -> int:
+        return self._dispatch_dropped
+
+    @property
     def store(self) -> EntityStateStore:
         return self._store
 
     def get_state(self, entity_id: str | None) -> str | None:
         return self._store.get(entity_id)
+
+    def _mark_disconnected(self) -> None:
+        """Clear connection flags and cached states so policies fail closed while offline."""
+        self._connected = False
+        self._hydrated = False
+        self._store.clear()
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -161,28 +179,52 @@ class HomeAssistantClient:
         self._msg_id += 1
         return mid
 
+    async def _run_dispatch_worker(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                entity_id, old_state, new_state = await asyncio.wait_for(
+                    self._dispatch_queue.get(),
+                    timeout=1.0,
+                )
+            except TimeoutError:
+                continue
+            if self._on_state_change is None:
+                continue
+            try:
+                await self._on_state_change(entity_id, old_state, new_state)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.exception("HA state-change callback failed for %s", entity_id)
+
     async def run_ws_loop(self, stop_event: asyncio.Event) -> None:
         """Maintain persistent HA WebSocket connection with exponential backoff."""
         if not self._ws_url or not self._token:
             LOGGER.warning("HA WebSocket mirror disabled (HA_URL or HA_TOKEN unset)")
             return
 
+        dispatch_task = asyncio.create_task(self._run_dispatch_worker(stop_event))
         backoff = self._reconnect_initial
-        while not stop_event.is_set():
-            try:
-                await self._run_single_ws_session(stop_event)
-                backoff = self._reconnect_initial
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self._connected = False
-                LOGGER.warning(
-                    "HA WebSocket disconnected (%s); reconnecting in %.1fs", exc, backoff
-                )
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop_event.wait(), timeout=backoff)
-                backoff = min(backoff * 2.0, self._reconnect_max)
-        self._connected = False
+        try:
+            while not stop_event.is_set():
+                try:
+                    await self._run_single_ws_session(stop_event)
+                    backoff = self._reconnect_initial
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._mark_disconnected()
+                    LOGGER.warning(
+                        "HA WebSocket disconnected (%s); reconnecting in %.1fs", exc, backoff
+                    )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                    backoff = min(backoff * 2.0, self._reconnect_max)
+        finally:
+            self._mark_disconnected()
+            dispatch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await dispatch_task
 
     async def _run_single_ws_session(self, stop_event: asyncio.Event) -> None:
         async with websockets.connect(self._ws_url, ping_interval=30, ping_timeout=10) as ws:
@@ -194,6 +236,7 @@ class HomeAssistantClient:
             if auth_reply.get("type") != "auth_ok":
                 raise RuntimeError(f"HA WS auth failed: {auth_reply}")
 
+            self._store.clear()
             self._connected = True
             self._hydrated = False
 
@@ -217,6 +260,20 @@ class HomeAssistantClient:
                     continue
                 msg = json.loads(raw)
                 await self.handle_ws_message(msg, states_req_id=states_id)
+
+    def _enqueue_state_change(
+        self,
+        entity_id: str,
+        old_state: str | None,
+        new_state: str | None,
+    ) -> None:
+        if self._on_state_change is None:
+            return
+        try:
+            self._dispatch_queue.put_nowait((entity_id, old_state, new_state))
+        except asyncio.QueueFull:
+            self._dispatch_dropped += 1
+            LOGGER.warning("HA state-change dispatch queue full; dropped update for %s", entity_id)
 
     async def handle_ws_message(
         self,
@@ -252,8 +309,8 @@ class HomeAssistantClient:
                 else None
             )
             changed, old_state = self._store.update(entity_id, new_state)
-            if changed and self._on_state_change is not None:
-                await self._on_state_change(entity_id, old_state, new_state)
+            if changed:
+                self._enqueue_state_change(entity_id, old_state, new_state)
 
     async def call_service(
         self,

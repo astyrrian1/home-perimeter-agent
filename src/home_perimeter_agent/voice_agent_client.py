@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, Field
@@ -22,16 +23,14 @@ class ContextUpdateRequest(BaseModel):
 class StartSessionRequest(BaseModel):
     zone_id: str | None = None
     event_id: str | None = None
-    source: str = "home-perimeter-agent"
     trigger_reason: str = "external_trigger"
     context: str = Field(default="", max_length=300)
-    greeting_override: str = Field(default="", max_length=240)
 
 
 class AnnounceEventRequest(BaseModel):
     zone_id: str | None = None
     mode: AnnounceMode = "verbatim"
-    text: str = ""
+    text: str = Field(default="", max_length=1200)
     directive: str = Field(default="", max_length=300)
     tone: AnnounceTone = "neutral"
     include_snapshot: bool = False
@@ -48,7 +47,7 @@ class EventActionResponse(BaseModel):
 
 class AnnounceActionResponse(BaseModel):
     ok: bool
-    announcement_id: str | None = None
+    announce_id: str | None = None
     zone_id: str = ""
     spoken_text: str = ""
     latency_ms: int = 0
@@ -61,11 +60,10 @@ class ZoneStatus(BaseModel):
     priority: int = 0
     capabilities: list[str] = Field(default_factory=list)
     active: bool = False
-    announcing: bool = False
 
 
 class ZoneListResponse(BaseModel):
-    default_zone: str = ""
+    default_zone_id: str = ""
     active_zone_id: str | None = None
     active_session_id: str | None = None
     zones: list[ZoneStatus] = Field(default_factory=list)
@@ -118,14 +116,16 @@ class VoiceAgentClient:
         *,
         ttl_seconds: float | None = None,
     ) -> EventActionResponse:
+        safe_key = quote(key, safe="")
         body = ContextUpdateRequest(note=note[:300], ttl_seconds=ttl_seconds)
         payload = body.model_dump(exclude_none=True)
-        resp = await self._get_client().put(f"/v1/context/{key}", json=payload)
+        resp = await self._get_client().put(f"/v1/context/{safe_key}", json=payload)
         resp.raise_for_status()
         return EventActionResponse.model_validate(resp.json())
 
     async def delete_context(self, key: str) -> EventActionResponse:
-        resp = await self._get_client().delete(f"/v1/context/{key}")
+        safe_key = quote(key, safe="")
+        resp = await self._get_client().delete(f"/v1/context/{safe_key}")
         resp.raise_for_status()
         return EventActionResponse.model_validate(resp.json())
 
@@ -134,24 +134,21 @@ class VoiceAgentClient:
         *,
         zone_id: str | None = None,
         event_id: str | None = None,
-        source: str = "home-perimeter-agent",
         trigger_reason: str = "external_trigger",
         context: str = "",
-        greeting_override: str = "",
     ) -> EventActionResponse:
         body = StartSessionRequest(
             zone_id=zone_id,
             event_id=event_id,
-            source=source,
             trigger_reason=trigger_reason,
             context=context[:300],
-            greeting_override=greeting_override[:240],
         )
         resp = await self._get_client().post(
             "/v1/sessions",
             json=body.model_dump(exclude_none=True),
         )
         resp.raise_for_status()
+        self._zones_cache = None
         return EventActionResponse.model_validate(resp.json())
 
     async def stop_session(
@@ -160,11 +157,13 @@ class VoiceAgentClient:
         *,
         reason: str = "external_stop",
     ) -> EventActionResponse:
+        safe_id = quote(session_id, safe="")
         resp = await self._get_client().delete(
-            f"/v1/sessions/{session_id}",
+            f"/v1/sessions/{safe_id}",
             params={"reason": reason},
         )
         resp.raise_for_status()
+        self._zones_cache = None
         return EventActionResponse.model_validate(resp.json())
 
     async def announce(
@@ -183,7 +182,7 @@ class VoiceAgentClient:
         body = AnnounceEventRequest(
             zone_id=zone_id,
             mode=mode,
-            text=text,
+            text=text[:1200],
             directive=directive[:300],
             tone=tone,
             include_snapshot=include_snapshot,
@@ -191,12 +190,17 @@ class VoiceAgentClient:
             if_busy=if_busy,
             event_id=event_id,
         )
+        t0 = time.perf_counter()
         resp = await self._get_client().post(
             "/v1/events/announce",
             json=body.model_dump(exclude_none=True),
         )
         resp.raise_for_status()
-        return AnnounceActionResponse.model_validate(resp.json())
+        elapsed_ms = int((time.perf_counter() - t0) * 1000.0)
+        parsed = AnnounceActionResponse.model_validate(resp.json())
+        if parsed.latency_ms == 0:
+            parsed = parsed.model_copy(update={"latency_ms": elapsed_ms})
+        return parsed
 
     async def get_zones(self, *, use_cache: bool = True) -> ZoneListResponse:
         now = time.monotonic()

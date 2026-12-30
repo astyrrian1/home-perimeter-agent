@@ -204,7 +204,6 @@ class AudioAnomalyEvent:
 class StartVoiceSessionAction:
     zone_id: str
     event_id: str
-    source: str
     trigger_reason: str
     context: str = ""
 
@@ -308,8 +307,8 @@ def evaluate_review(
     if cam is None:
         return PolicyDecision(reason="unknown_camera", suppressed=True)
 
-    # Ignore unzoned road spillover on cameras with explicit private zones.
-    if event.zones and not _zone_matches_camera(event.zones, cam):
+    # Fail closed when private_zones are configured and event.zones is empty or disjoint.
+    if not _zone_matches_camera(event.zones, cam):
         return PolicyDecision(reason="outside_private_zones", suppressed=True)
 
     proxy_base = cfg.notifications.frigate_proxy_base.rstrip("/")
@@ -340,6 +339,10 @@ def evaluate_review(
             )
             return PolicyDecision(actions=tuple(actions), reason="l0_package_notice")
         return PolicyDecision(reason="l0_suppressed", suppressed=True)
+
+    # Ignore review end updates for L1/L2 deterrence so departing visitors are not re-announced.
+    if event.event_type == "end":
+        return PolicyDecision(reason="l1_l2_end_ignored", suppressed=True)
 
     if event.threat_level == 1:
         title = event.title or f"Suspicious activity ({display})"
@@ -476,6 +479,8 @@ def evaluate_person_event(
         "fedex",
         "usps",
     }:
+        if not snapshot.toggles.can_garage_voice():
+            return PolicyDecision(reason="arrival_context_toggle_off", suppressed=True)
         if not _zone_matches_camera(event.zones, cam):
             return PolicyDecision(reason="outside_private_zones", suppressed=True)
         detail = f"{label_lower} entered driveway ({cam.display_name})"
@@ -589,7 +594,6 @@ def evaluate_person_event(
                 StartVoiceSessionAction(
                     zone_id=cam.voice_zone,
                     event_id=event.event_id,
-                    source="home-perimeter-agent",
                     trigger_reason="driveway_person_dwell",
                     context=arrival_context[:300],
                 ),

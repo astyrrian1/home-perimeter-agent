@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import threading
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -38,6 +39,7 @@ class CameraAudioStreamWorker:
         stt_client: GraniteSttClient,
         is_window_active: ActiveWindowFn,
         on_anomaly: AnomalyCallback,
+        queue_maxsize: int = 64,
     ) -> None:
         self.camera = camera
         self.cam_cfg = cam_cfg
@@ -46,6 +48,7 @@ class CameraAudioStreamWorker:
         self._stt = stt_client
         self._is_window_active = is_window_active
         self._on_anomaly = on_anomaly
+        self._queue_maxsize = queue_maxsize
         self._hpf = ButterworthHighPass2(
             cutoff_hz=audio_cfg.hpf_cutoff_hz,
             sample_rate_hz=SILERO_SAMPLE_RATE,
@@ -61,6 +64,7 @@ class CameraAudioStreamWorker:
         self.segments_emitted = 0
         self.anomalies_emitted = 0
         self.stream_errors = 0
+        self.dropped_frames = 0
 
     def active_window_open(self) -> bool:
         return bool(self.cam_cfg.audio.always_on or self._is_window_active())
@@ -70,6 +74,19 @@ class CameraAudioStreamWorker:
         self._vad.reset()
         self._segmenter.reset()
         self._frame_buf.clear()
+
+    def _enqueue_frame(self, queue: asyncio.Queue[bytes | None], item: bytes | None) -> None:
+        try:
+            queue.put_nowait(item)
+        except asyncio.QueueFull:
+            if item is None:
+                # Make room for EOF sentinel so consumer never deadlocks waiting for reader exit.
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(None)
+                return
+            self.dropped_frames += 1
 
     async def process_pcm16_chunk(self, pcm16_16k: bytes) -> None:
         """Process decoded 16 kHz mono PCM16 bytes through HPF, VAD, and segmenter."""
@@ -135,19 +152,30 @@ class CameraAudioStreamWorker:
                     await asyncio.wait_for(stop_event.wait(), timeout=2.0)
                 continue
 
-            queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+            queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=self._queue_maxsize)
+            session_stop = threading.Event()
             loop = asyncio.get_running_loop()
             reader_task = asyncio.create_task(
-                asyncio.to_thread(self._read_rtsp_blocking, rtsp_url, stop_event, loop, queue)
+                asyncio.to_thread(
+                    self._read_rtsp_blocking,
+                    rtsp_url,
+                    session_stop,
+                    loop,
+                    queue,
+                )
             )
+            received_frames = False
             try:
                 while not stop_event.is_set():
                     chunk = await queue.get()
                     if chunk is None:
                         break
+                    received_frames = True
                     await self.process_pcm16_chunk(chunk)
-                backoff = self.audio_cfg.reconnect_initial_seconds
+                if received_frames:
+                    backoff = self.audio_cfg.reconnect_initial_seconds
             except asyncio.CancelledError:
+                session_stop.set()
                 raise
             except Exception as exc:
                 self.stream_errors += 1
@@ -155,8 +183,8 @@ class CameraAudioStreamWorker:
                     "[audio:%s] stream error (%s); retrying in %.1fs", self.camera, exc, backoff
                 )
             finally:
+                session_stop.set()
                 if not reader_task.done():
-                    reader_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await reader_task
                 self.reset_pipeline()
@@ -169,7 +197,7 @@ class CameraAudioStreamWorker:
     def _read_rtsp_blocking(
         self,
         rtsp_url: str,
-        stop_event: asyncio.Event,
+        session_stop: threading.Event,
         loop: asyncio.AbstractEventLoop,
         queue: asyncio.Queue[bytes | None],
     ) -> None:
@@ -179,7 +207,7 @@ class CameraAudioStreamWorker:
         try:
             container = av.open(
                 rtsp_url,
-                options={"rtsp_transport": "tcp", "stimeout": "5000000"},
+                options={"rtsp_transport": "tcp", "timeout": "5000000"},
             )
             if not container.streams.audio:
                 raise RuntimeError("RTSP stream has no audio track")
@@ -187,13 +215,14 @@ class CameraAudioStreamWorker:
             resampler = av.AudioResampler(format="s16", layout="mono", rate=SILERO_SAMPLE_RATE)
 
             for packet in container.demux(stream):
-                if stop_event.is_set() or not self.active_window_open():
+                if session_stop.is_set() or not self.active_window_open():
                     break
                 for frame in packet.decode():
                     for resampled in resampler.resample(frame):
                         pcm = resampled.to_ndarray().tobytes()
                         if pcm:
-                            asyncio.run_coroutine_threadsafe(queue.put(pcm), loop)
+                            with contextlib.suppress(RuntimeError):
+                                loop.call_soon_threadsafe(self._enqueue_frame, queue, pcm)
         except Exception as exc:
             self.stream_errors += 1
             LOGGER.warning("[audio:%s] RTSP reader exited: %s", self.camera, exc)
@@ -201,4 +230,5 @@ class CameraAudioStreamWorker:
             if container is not None:
                 with contextlib.suppress(Exception):
                     container.close()
-            asyncio.run_coroutine_threadsafe(queue.put(None), loop)
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._enqueue_frame, queue, None)

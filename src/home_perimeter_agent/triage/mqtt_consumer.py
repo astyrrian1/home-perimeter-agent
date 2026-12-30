@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Callable, Coroutine
+from concurrent.futures import Future
 from typing import Any, Literal
 
 import paho.mqtt.client as mqtt
@@ -15,6 +17,13 @@ LOGGER = logging.getLogger(__name__)
 
 ReviewCallback = Callable[[ReviewEvent], Coroutine[Any, Any, None]]
 PersonCallback = Callable[[PersonEvent], Coroutine[Any, Any, None]]
+ConnectCallback = Callable[[], None]
+
+
+def _log_future_exception(fut: Future[None]) -> None:
+    exc = fut.exception()
+    if exc is not None:
+        LOGGER.error("MQTT callback coroutine failed: %s", exc, exc_info=exc)
 
 
 def parse_review_payload(raw_payload: bytes | bytearray | str) -> ReviewEvent | None:
@@ -54,7 +63,8 @@ def parse_review_payload(raw_payload: bytes | bytearray | str) -> ReviewEvent | 
     confidence: float | None = None
     if confidence_raw is not None:
         try:
-            confidence = float(confidence_raw)
+            parsed_conf = float(confidence_raw)
+            confidence = parsed_conf if math.isfinite(parsed_conf) else None
         except (TypeError, ValueError):
             confidence = None
 
@@ -111,7 +121,9 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
     dwell_seconds = 0.0
     try:
         if start_time is not None and frame_time is not None:
-            dwell_seconds = max(0.0, float(frame_time) - float(start_time))
+            raw_dwell = float(frame_time) - float(start_time)
+            if math.isfinite(raw_dwell):
+                dwell_seconds = max(0.0, raw_dwell)
     except (TypeError, ValueError):
         dwell_seconds = 0.0
 
@@ -154,6 +166,7 @@ class FrigateMqttConsumer:
         client_id: str = "home-perimeter-agent",
         on_review: ReviewCallback | None = None,
         on_event: PersonCallback | None = None,
+        on_connect: ConnectCallback | None = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -162,6 +175,7 @@ class FrigateMqttConsumer:
         self._client_id = client_id
         self._on_review = on_review
         self._on_event = on_event
+        self._on_connect = on_connect
         self._client: mqtt.Client | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._connected = False
@@ -191,8 +205,8 @@ class FrigateMqttConsumer:
 
     def stop(self) -> None:
         if self._client is not None:
-            self._client.loop_stop()
             self._client.disconnect()
+            self._client.loop_stop()
             self._client = None
         self._connected = False
 
@@ -216,6 +230,11 @@ class FrigateMqttConsumer:
             LOGGER.info(
                 "Connected to MQTT %s:%d and subscribed to Frigate topics", self._host, self._port
             )
+            if self._on_connect is not None:
+                try:
+                    self._on_connect()
+                except Exception:
+                    LOGGER.exception("MQTT on_connect callback failed")
         else:
             LOGGER.warning("MQTT connect failed: reason=%s", reason_code)
 
@@ -236,8 +255,10 @@ class FrigateMqttConsumer:
         if topic == "frigate/reviews" and self._on_review is not None:
             review = parse_review_payload(msg.payload)
             if review is not None:
-                asyncio.run_coroutine_threadsafe(self._on_review(review), self._loop)
+                fut = asyncio.run_coroutine_threadsafe(self._on_review(review), self._loop)
+                fut.add_done_callback(_log_future_exception)
         elif topic == "frigate/events" and self._on_event is not None:
             event = parse_event_payload(msg.payload)
             if event is not None:
-                asyncio.run_coroutine_threadsafe(self._on_event(event), self._loop)
+                fut = asyncio.run_coroutine_threadsafe(self._on_event(event), self._loop)
+                fut.add_done_callback(_log_future_exception)
