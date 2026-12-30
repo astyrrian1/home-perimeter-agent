@@ -27,29 +27,30 @@ flowchart LR
 
 ## Configuration
 
-1. Copy `config/perimeter.example.yaml` to a local `perimeter.yaml` (gitignored) and fill in your
-   hosts, entity IDs, and camera RTSP URLs. RFC 5737 placeholder addresses are used in the example
-   config:
+1. Copy `config/perimeter.example.yaml` to `config/perimeter.yaml` (gitignored; the default
+   `PERIMETER_CONFIG_PATH`) and fill in your hosts, entity IDs, and camera RTSP URLs. RFC 5737
+   placeholder addresses are used in the example config:
    - Home Assistant example: `http://192.0.2.10:8123`
    - MQTT broker example: `192.0.2.20:1883`
    - `go2rtc` example: `rtsp://198.51.100.10:8554/<stream>`
-2. Provide secrets via environment variables (or `perimeter.env` for the Quadlet):
+2. Copy `.env.example` to `.env` (local dev) or `perimeter.env` (Quadlet, gitignored) and provide
+   secrets via environment variables:
    - `HA_URL` (e.g. `http://192.0.2.10:8123`)
    - `HA_TOKEN`
    - `MQTT_HOST` (e.g. `192.0.2.20`)
    - `MQTT_PORT` (`1883`)
    - `MQTT_USERNAME` / `MQTT_PASSWORD` (optional)
    - `EVENT_API_TOKEN` (Bearer token for `home-voice-agent`)
-   - `PERIMETER_CONFIG_PATH` (default: `config/perimeter.yaml`)
+   - `PERIMETER_CONFIG_PATH` (default: `config/perimeter.yaml`; startup fails clearly if missing)
    - `LISTEN_HOST` (`127.0.0.1`), `LISTEN_PORT` (`8191`)
 
 ## Local Development
 
 ```bash
-uv sync
-uv run ruff check
+uv sync --extra dev
 uv run ruff format --check
-uv run mypy src
+uv run ruff check
+uv run mypy
 uv run pytest
 ```
 

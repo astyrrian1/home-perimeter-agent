@@ -170,6 +170,10 @@ class PerimeterSupervisor:
     def snapshot(self) -> HouseSnapshot:
         return HouseSnapshot.from_store(self.ha_client.store, self.cfg)
 
+    def is_audio_enabled(self) -> bool:
+        """Fail-closed check: requires HA hydration AND audio sentinel opt-in toggle ON."""
+        return self.ha_client.hydrated and self.snapshot().toggles.can_audio_sentinel()
+
     def _on_mqtt_connect(self) -> None:
         """Publish HA MQTT Discovery after initial connect and on every broker reconnect."""
         for cam_id, cam_cfg in self.cfg.cameras.items():
@@ -209,10 +213,8 @@ class PerimeterSupervisor:
                 audio_cfg=self.cfg.audio_sentinel,
                 vad_gate=vad_gate,
                 stt_client=self.stt_client,
-                is_window_active=lambda: (
-                    self.snapshot().toggles.can_audio_sentinel()
-                    and self.snapshot().is_secure_or_quiet
-                ),
+                is_audio_enabled=self.is_audio_enabled,
+                is_window_active=lambda: self.snapshot().is_secure_or_quiet,
                 on_anomaly=self._on_audio_anomaly,
             )
             self.audio_workers.append(worker)
@@ -244,10 +246,17 @@ class PerimeterSupervisor:
             self.metrics.errors += 1
             LOGGER.debug("Failed syncing house_state to home-voice-agent", exc_info=True)
 
-        if entity_id == self.cfg.house.garage_door_entity:
+        if entity_id == self.cfg.house.garage_door_entity or (
+            self._active_session_id is not None and snap.is_garage_door_open
+        ):
             async with self._session_lock:
+                door_state = (
+                    new_state
+                    if entity_id == self.cfg.house.garage_door_entity
+                    else snap.garage_door
+                )
                 decision = evaluate_garage_door_change(
-                    new_state,
+                    door_state,
                     active_session_id=self._active_session_id,
                     active_voice_zone=self._active_voice_zone,
                 )
@@ -295,9 +304,12 @@ class PerimeterSupervisor:
                 await self._execute_actions_locked(tuple(filtered))
 
     async def _on_audio_anomaly(self, event: AudioAnomalyEvent) -> None:
+        if not self.is_audio_enabled():
+            self.metrics.actions_suppressed += 1
+            return
         snap = self.snapshot()
         cam = self.cfg.cameras.get(event.camera)
-        if cam is None or not snap.toggles.can_audio_sentinel():
+        if cam is None:
             self.metrics.actions_suppressed += 1
             return
         if not (snap.is_secure_or_quiet or cam.audio.always_on):
@@ -306,6 +318,11 @@ class PerimeterSupervisor:
         if await self.voice_client.is_duplex_active():
             self.metrics.actions_suppressed += 1
             return
+        # Revalidate opt-in toggle after awaiting /v1/zones before publishing or executing.
+        if not self.is_audio_enabled():
+            self.metrics.actions_suppressed += 1
+            return
+        snap = self.snapshot()
 
         self.metrics.audio_anomalies += 1
         self.audio_publisher.publish_anomaly(event)
@@ -314,12 +331,53 @@ class PerimeterSupervisor:
             self.metrics.actions_suppressed += 1
         await self._execute_actions(decision.actions)
 
+    def _is_action_permitted(self, action: PolicyAction) -> bool:
+        """Revalidate HA hydration and controlling opt-in toggles right before each write."""
+        # Stopping an already-active voice session is a safety teardown and is always allowed.
+        if isinstance(action, StopVoiceSessionAction):
+            return True
+        if not self.ha_client.hydrated:
+            return False
+        snap = self.snapshot()
+        if isinstance(action, SetContextAction):
+            return snap.toggles.can_garage_voice()
+        if isinstance(action, StartVoiceSessionAction):
+            if not snap.toggles.can_announce_zone(action.zone_id, self.cfg):
+                return False
+            if action.trigger_reason == "driveway_person_dwell":
+                return snap.can_start_daytime_duplex()
+            return True
+        if isinstance(action, AnnounceAction):
+            if action.required_toggle is not None:
+                return snap.toggles.is_toggle_enabled(action.required_toggle)
+            return snap.toggles.can_announce_zone(action.zone_id, self.cfg)
+        if isinstance(action, NotifyAction):
+            if not snap.toggles.can_notify():
+                return False
+            if action.required_toggle is not None:
+                return snap.toggles.is_toggle_enabled(action.required_toggle)
+            return True
+        # Exhaustive final branch: LightAction
+        if not snap.toggles.can_control_lights():
+            return False
+        if action.required_toggle is not None:
+            return snap.toggles.is_toggle_enabled(action.required_toggle)
+        return True
+
     async def _execute_actions(self, actions: tuple[PolicyAction, ...]) -> None:
         async with self._session_lock:
             await self._execute_actions_locked(actions)
 
     async def _execute_actions_locked(self, actions: tuple[PolicyAction, ...]) -> None:
         for action in actions:
+            if not self._is_action_permitted(action):
+                self.metrics.actions_suppressed += 1
+                LOGGER.debug(
+                    "Suppressed perimeter action %s at execution time (hydrated=%s)",
+                    type(action).__name__,
+                    self.ha_client.hydrated,
+                )
+                continue
             try:
                 if isinstance(action, SetContextAction):
                     self._last_arrival_context = action.note
@@ -368,7 +426,7 @@ class PerimeterSupervisor:
                 self.metrics.actions_executed += 1
             except Exception:
                 self.metrics.errors += 1
-                LOGGER.exception("Failed executing perimeter action: %s", action)
+                LOGGER.exception("Failed executing perimeter action: %s", type(action).__name__)
 
 
 def create_app(
@@ -405,7 +463,9 @@ def create_app(
 
     @app.get("/readyz")
     async def readyz() -> JSONResponse:
-        ha_ok = supervisor.ha_client.connected or not cfg_settings.ha_url
+        ha_ok = (
+            supervisor.ha_client.connected and supervisor.ha_client.hydrated
+        ) or not cfg_settings.ha_url
         mqtt_ok = supervisor.mqtt.connected or not cfg_settings.mqtt_host
         ready = ha_ok and mqtt_ok
         payload = {

@@ -217,13 +217,16 @@ class VoiceAgentClient:
         return parsed
 
     async def is_duplex_active(self) -> bool:
-        """Return True if any zone currently holds a duplex voice session."""
+        """Return True if any zone currently holds a duplex voice session (fails closed)."""
         try:
             zones = await self.get_zones(use_cache=True)
             return bool(zones.active_session_id)
-        except Exception:
-            LOGGER.debug("Unable to query /v1/zones for duplex status", exc_info=True)
-            return False
+        except Exception as exc:
+            LOGGER.warning(
+                "Unable to query /v1/zones for duplex status (%s); failing closed",
+                exc,
+            )
+            return True
 
     async def healthcheck(self) -> bool:
         try:

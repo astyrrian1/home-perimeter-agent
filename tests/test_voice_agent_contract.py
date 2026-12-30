@@ -148,3 +148,25 @@ async def test_voice_agent_openapi_contract_and_auth() -> None:
     assert "reason=person_departed" in captured[4][4]
     assert captured[5][0] == "DELETE"
     assert captured[5][1] == "/v1/context/driveway%2Farrival"
+
+
+async def test_is_duplex_active_fails_closed_on_error_or_timeout() -> None:
+    def failing_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="service unavailable")
+
+    err_client = VoiceAgentClient(
+        "http://127.0.0.1:8189",
+        transport=httpx.MockTransport(failing_handler),
+    )
+    assert await err_client.is_duplex_active() is True
+    await err_client.aclose()
+
+    def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    timeout_client = VoiceAgentClient(
+        "http://127.0.0.1:8189",
+        transport=httpx.MockTransport(timeout_handler),
+    )
+    assert await timeout_client.is_duplex_active() is True
+    await timeout_client.aclose()

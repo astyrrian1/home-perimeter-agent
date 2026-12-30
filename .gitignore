@@ -8,7 +8,11 @@ __pycache__/
 dist/
 build/
 .env
+perimeter.env
+*.env
+!.env.example
 config/perimeter.yaml
 !config/perimeter.example.yaml
 *.log
+._*
 .DS_Store

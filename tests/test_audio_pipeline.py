@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import threading
 from pathlib import Path
@@ -284,7 +285,9 @@ async def test_granite_stt_http_error_and_recheck_inside_semaphore() -> None:
     await recheck_client.aclose()
 
 
-async def test_stream_worker_bounded_queue_drop_backoff_and_clean_stop() -> None:
+async def test_stream_worker_bounded_queue_drop_backoff_and_clean_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class ZeroVad:
         def reset(self) -> None:
             pass
@@ -311,6 +314,7 @@ async def test_stream_worker_bounded_queue_drop_backoff_and_clean_stop() -> None
         ),
         vad_gate=ZeroVad(),
         stt_client=GraniteSttClient("http://127.0.0.1:13320"),
+        is_audio_enabled=lambda: True,
         is_window_active=lambda: True,
         on_anomaly=on_anomaly,
         queue_maxsize=2,
@@ -339,7 +343,7 @@ async def test_stream_worker_bounded_queue_drop_backoff_and_clean_stop() -> None
         worker.stream_errors += 1
         loop.call_soon_threadsafe(worker._enqueue_frame, queue, None)
 
-    worker._read_rtsp_blocking = fake_reader  # type: ignore[method-assign]
+    monkeypatch.setattr(worker, "_read_rtsp_blocking", fake_reader)
     stop_event = asyncio.Event()
     task = asyncio.create_task(worker.run(stop_event))
     await asyncio.sleep(0.18)
@@ -349,3 +353,159 @@ async def test_stream_worker_bounded_queue_drop_backoff_and_clean_stop() -> None
     assert len(seen_stops) >= 2
     assert all(ev.is_set() for ev in seen_stops)
     await worker._stt.aclose()
+
+
+async def test_always_on_does_not_bypass_audio_toggle_and_zero_stt_calls() -> None:
+    stt_calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal stt_calls
+        stt_calls += 1
+        return httpx.Response(200, json={"text": "secret spoken words"})
+
+    class AlwaysSpeechVad:
+        def reset(self) -> None:
+            pass
+
+        def speech_probability(self, _pcm: bytes) -> float:
+            return 0.99
+
+    anomalies: list[AudioAnomalyEvent] = []
+
+    async def on_anomaly(ev: AudioAnomalyEvent) -> None:
+        anomalies.append(ev)
+
+    toggle_enabled = False
+    stt_client = GraniteSttClient(
+        "http://127.0.0.1:13320",
+        transport=httpx.MockTransport(handler),
+    )
+    worker = CameraAudioStreamWorker(
+        camera="backyard",
+        cam_cfg=CameraConfig(
+            display_name="Backyard",
+            audio=CameraAudioConfig(
+                enabled=True,
+                always_on=True,
+                rtsp_url="rtsp://198.51.100.10/a",
+            ),
+        ),
+        audio_cfg=AudioSentinelConfig(min_speech_ms=64, end_silence_ms=64, pre_roll_ms=0),
+        vad_gate=AlwaysSpeechVad(),
+        stt_client=stt_client,
+        is_audio_enabled=lambda: toggle_enabled,
+        is_window_active=lambda: False,
+        on_anomaly=on_anomaly,
+    )
+
+    assert worker.active_window_open() is False
+    # Feed enough PCM16 audio to trigger multiple segments if active.
+    pcm = b"\x10\x00" * (SILERO_WINDOW_SAMPLES * 20)
+    await worker.process_pcm16_chunk(pcm)
+    assert stt_calls == 0
+    assert worker.segments_emitted == 0
+    assert anomalies == []
+
+    # Direct segment handling also respects toggle OFF.
+    from home_perimeter_agent.audio_sentinel.vad import SpeechSegment
+
+    seg = SpeechSegment(
+        pcm16_16k=b"\x10\x00" * SILERO_WINDOW_SAMPLES * 4,
+        speech_ms=128,
+        duration_ms=128,
+        vad_peak=0.99,
+        frame_count=4,
+        ended_by="silence",
+    )
+    await worker._handle_segment(seg)
+    assert stt_calls == 0
+    assert anomalies == []
+
+    # Flipping toggle ON opens always_on window even when quiet/armed window is False.
+    toggle_enabled = True
+    assert worker.active_window_open() is True
+    await stt_client.aclose()
+
+
+async def test_stream_worker_logs_redact_raw_transcript(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_phrase = "meet me behind the red shed at midnight"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": secret_phrase})
+
+    class ZeroVad:
+        def reset(self) -> None:
+            pass
+
+        def speech_probability(self, _pcm: bytes) -> float:
+            return 0.0
+
+    anomalies: list[AudioAnomalyEvent] = []
+
+    async def on_anomaly(ev: AudioAnomalyEvent) -> None:
+        anomalies.append(ev)
+
+    stt_client = GraniteSttClient(
+        "http://127.0.0.1:13320",
+        transport=httpx.MockTransport(handler),
+    )
+    worker = CameraAudioStreamWorker(
+        camera="backyard",
+        cam_cfg=CameraConfig(
+            display_name="Backyard",
+            audio=CameraAudioConfig(enabled=True, always_on=True),
+        ),
+        audio_cfg=AudioSentinelConfig(),
+        vad_gate=ZeroVad(),
+        stt_client=stt_client,
+        is_audio_enabled=lambda: True,
+        is_window_active=lambda: True,
+        on_anomaly=on_anomaly,
+    )
+
+    from home_perimeter_agent.audio_sentinel.vad import SpeechSegment
+
+    seg = SpeechSegment(
+        pcm16_16k=b"\x10\x00" * SILERO_WINDOW_SAMPLES * 4,
+        speech_ms=512,
+        duration_ms=512,
+        vad_peak=0.95,
+        frame_count=16,
+        ended_by="silence",
+    )
+    with caplog.at_level(logging.DEBUG, logger="home_perimeter_agent.audio_sentinel.stream_worker"):
+        await worker._handle_segment(seg)
+
+    assert len(anomalies) == 1
+    assert anomalies[0].transcript == secret_phrase
+    combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret_phrase not in combined_logs
+    assert "red shed" not in combined_logs
+    assert "word_count=8" in combined_logs
+    assert f"char_len={len(secret_phrase)}" in combined_logs
+    await stt_client.aclose()
+
+
+async def test_granite_stt_fails_closed_when_busy_check_raises() -> None:
+    post_count = 0
+
+    def ok_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal post_count
+        post_count += 1
+        return httpx.Response(200, json={"text": "hello world"})
+
+    async def broken_busy_check() -> bool:
+        raise RuntimeError("voice-agent unreachable")
+
+    client = GraniteSttClient(
+        "http://127.0.0.1:13320",
+        doorbell_busy_check=broken_busy_check,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    res = await client.transcribe_and_gate(b"\x00\x00" * 1600)
+    assert res.accepted is False
+    assert res.reason == "deferred_doorbell_active"
+    assert post_count == 0
+    await client.aclose()

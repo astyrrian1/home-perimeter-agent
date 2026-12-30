@@ -37,6 +37,7 @@ class CameraAudioStreamWorker:
         audio_cfg: AudioSentinelConfig,
         vad_gate: SpeechProbabilityGate,
         stt_client: GraniteSttClient,
+        is_audio_enabled: ActiveWindowFn,
         is_window_active: ActiveWindowFn,
         on_anomaly: AnomalyCallback,
         queue_maxsize: int = 64,
@@ -46,6 +47,7 @@ class CameraAudioStreamWorker:
         self.audio_cfg = audio_cfg
         self._vad = vad_gate
         self._stt = stt_client
+        self._is_audio_enabled = is_audio_enabled
         self._is_window_active = is_window_active
         self._on_anomaly = on_anomaly
         self._queue_maxsize = queue_maxsize
@@ -67,6 +69,9 @@ class CameraAudioStreamWorker:
         self.dropped_frames = 0
 
     def active_window_open(self) -> bool:
+        """Check opt-in toggle first; always_on never bypasses an OFF/unhydrated toggle."""
+        if not self._is_audio_enabled():
+            return False
         return bool(self.cam_cfg.audio.always_on or self._is_window_active())
 
     def reset_pipeline(self) -> None:
@@ -107,15 +112,18 @@ class CameraAudioStreamWorker:
                 await self._handle_segment(segment)
 
     async def _handle_segment(self, segment: SpeechSegment) -> None:
+        if not self.active_window_open():
+            return
         self.segments_emitted += 1
         result = await self._stt.transcribe_and_gate(segment.pcm16_16k)
         if not result.accepted:
             LOGGER.debug(
-                "[audio:%s] dropped segment (%dms, reason=%s, raw=%r)",
+                "[audio:%s] dropped segment (%dms, reason=%s, word_count=%d, char_len=%d)",
                 self.camera,
                 segment.duration_ms,
                 result.reason,
-                result.raw_text,
+                len(result.words),
+                len(result.raw_text),
             )
             return
 
@@ -129,11 +137,12 @@ class CameraAudioStreamWorker:
             snapshot_url=self.cam_cfg.audio.snapshot_url,
         )
         LOGGER.info(
-            "[audio:%s] anomaly accepted (%.1f ms STT, %dms clip): %r",
+            "[audio:%s] anomaly accepted (%.1f ms STT, %dms clip, word_count=%d, char_len=%d)",
             self.camera,
             result.latency_ms,
             segment.duration_ms,
-            result.transcript,
+            len(result.words),
+            len(result.transcript),
         )
         await self._on_anomaly(event)
 

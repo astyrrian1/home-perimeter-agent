@@ -65,8 +65,8 @@ class HouseEntitiesConfig(BaseModel):
 
 
 class NotificationsConfig(BaseModel):
-    mobile_service: str = "notify.mobile_app_owner_phone"
-    signal_service: str | None = "notify.signal"
+    mobile_service: str = "notify.mobile_app_resident"
+    signal_service: str | None = "notify.secondary_alert"
     frigate_proxy_base: str = "/api/frigate/notifications"
     dedupe_window_seconds: float = Field(default=120.0, ge=0.0)
     include_package_l0_cameras: list[str] = Field(default_factory=list)
@@ -164,7 +164,7 @@ class Settings(BaseSettings):
     listen_port: int = Field(default=8191, ge=1, le=65535)
     log_level: str = "INFO"
 
-    perimeter_config_path: Path = Path("config/perimeter.example.yaml")
+    perimeter_config_path: Path = Path("config/perimeter.yaml")
     silero_vad_model_path: Path | None = None
 
     ha_url: str = ""
@@ -182,7 +182,10 @@ class Settings(BaseSettings):
 def load_perimeter_config(path: Path) -> PerimeterConfig:
     """Load and validate perimeter YAML configuration."""
     if not path.is_file():
-        raise FileNotFoundError(f"Perimeter config not found: {path}")
+        raise FileNotFoundError(
+            f"Perimeter config not found: {path}. "
+            "Copy config/perimeter.example.yaml to config/perimeter.yaml or set PERIMETER_CONFIG_PATH."
+        )
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if raw is None:
         raw = {}

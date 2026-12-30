@@ -29,4 +29,10 @@ class ContextSync:
     async def push_driveway_arrival(self, note: str, *, ttl_seconds: float | None = None) -> None:
         ttl = ttl_seconds or self._cfg.voice_agent.context_arrival_ttl_seconds
         await self._voice.put_context("driveway_arrival", note, ttl_seconds=ttl)
-        LOGGER.info("Pushed driveway_arrival context (ttl=%.0fs): %s", ttl, note)
+        plate_present = "plate=" in note
+        LOGGER.info(
+            "Pushed driveway_arrival context (ttl=%.0fs, char_len=%d, plate_present=%s)",
+            ttl,
+            len(note),
+            plate_present,
+        )

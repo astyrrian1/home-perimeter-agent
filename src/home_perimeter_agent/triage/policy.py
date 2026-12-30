@@ -66,6 +66,17 @@ class PolicyToggles:
             return self.can_garage_voice()
         return self.can_front_yard_announce()
 
+    def is_toggle_enabled(self, toggle_name: str) -> bool:
+        mapping = {
+            "notifications_enabled": self.can_notify(),
+            "garage_voice_enabled": self.can_garage_voice(),
+            "front_yard_announce_enabled": self.can_front_yard_announce(),
+            "delivery_announce_enabled": self.can_delivery_announce(),
+            "lighting_enabled": self.can_control_lights(),
+            "audio_sentinel_enabled": self.can_audio_sentinel(),
+        }
+        return mapping.get(toggle_name, False)
+
 
 @dataclass(frozen=True)
 class HouseSnapshot:
@@ -225,6 +236,14 @@ class AnnounceAction:
     context: str = ""
     if_busy: IfBusyMode = "skip"
     event_id: str | None = None
+    required_toggle: (
+        Literal[
+            "garage_voice_enabled",
+            "front_yard_announce_enabled",
+            "delivery_announce_enabled",
+        ]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +257,7 @@ class NotifyAction:
     event_id: str = ""
     snapshot_url: str | None = None
     clip_url: str | None = None
+    required_toggle: Literal["audio_sentinel_enabled"] | None = None
 
 
 @dataclass(frozen=True)
@@ -246,6 +266,7 @@ class LightAction:
     area_id: str | None = None
     warm_leds_switch: str | None = None
     brightness_pct: int | None = 100
+    required_toggle: Literal["audio_sentinel_enabled"] | None = None
 
 
 @dataclass(frozen=True)
@@ -522,6 +543,7 @@ def evaluate_person_event(
                     tone="friendly",
                     if_busy="skip",
                     event_id=event.event_id,
+                    required_toggle="delivery_announce_enabled",
                 )
             )
             return PolicyDecision(actions=tuple(actions), reason="daytime_delivery_announce")
@@ -652,10 +674,16 @@ def evaluate_audio_anomaly(
                 channels=("mobile", "signal"),
                 camera=event.camera,
                 snapshot_url=event.snapshot_url,
+                required_toggle="audio_sentinel_enabled",
             )
         )
     if snapshot.toggles.can_control_lights() and cam.exterior_light_entity:
-        actions.append(LightAction(entity_ids=(cam.exterior_light_entity,)))
+        actions.append(
+            LightAction(
+                entity_ids=(cam.exterior_light_entity,),
+                required_toggle="audio_sentinel_enabled",
+            )
+        )
     if not actions:
         return PolicyDecision(reason="audio_downstream_toggles_off", suppressed=True)
     return PolicyDecision(actions=tuple(actions), reason="audio_anomaly_alert")

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 from pathlib import Path
 
+import httpx
 import pytest
 
 from home_perimeter_agent.ha_client import EntityStateStore, HomeAssistantClient
-from home_perimeter_agent.main import BoundedTtlDedupe, PerimeterSupervisor
+from home_perimeter_agent.main import BoundedTtlDedupe, PerimeterSupervisor, create_app
 from home_perimeter_agent.settings import PerimeterConfig, Settings, load_perimeter_config
+from home_perimeter_agent.triage.context_sync import ContextSync
 from home_perimeter_agent.triage.mqtt_consumer import parse_event_payload, parse_review_payload
 from home_perimeter_agent.triage.notifier import PerimeterNotifier
 from home_perimeter_agent.triage.policy import (
@@ -26,6 +30,7 @@ from home_perimeter_agent.triage.policy import (
     evaluate_person_event,
     evaluate_review,
 )
+from home_perimeter_agent.voice_agent_client import VoiceAgentClient
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "config" / "perimeter.example.yaml"
 
@@ -88,18 +93,18 @@ def test_all_toggles_off_produces_zero_actions_everywhere(cfg: PerimeterConfig) 
                     threat_level=level,
                     title="Test",
                     short_summary="Test summary",
-                    zones=("Driveway_Parking",),
+                    zones=("driveway",),
                     objects=("person",),
                     event_id="evt-1",
                 )
                 assert evaluate_review(rev, snap, cfg).actions == ()
 
             for cam, zone in (
-                ("garage", ("Driveway_Parking",)),
-                ("front_yard_side", ("front_yard",)),
+                ("garage", ("driveway",)),
+                ("front_yard", ("front_yard",)),
                 ("backyard", ()),
                 ("alley", ()),
-                ("garage_side", ("Driveway_Area",)),
+                ("driveway_side", ("driveway_approach",)),
             ):
                 person = PersonEvent(
                     event_id="evt-p1",
@@ -114,10 +119,10 @@ def test_all_toggles_off_produces_zero_actions_everywhere(cfg: PerimeterConfig) 
             for arrival_label in ("car", "amazon"):
                 arrival = PersonEvent(
                     event_id=f"evt-arr-{arrival_label}",
-                    camera="garage_side",
+                    camera="driveway_side",
                     event_type="new",
                     label=arrival_label,
-                    zones=("Driveway_Area",),
+                    zones=("driveway_approach",),
                 )
                 assert evaluate_person_event(arrival, snap, cfg).actions == ()
 
@@ -146,7 +151,7 @@ def test_unknown_or_unavailable_toggles_fail_closed(
     snap = _daytime_clear_snapshot(alarm_state="armed_night", quiet_hours="on", toggles=toggles)
     rev = ReviewEvent(
         review_id="r2",
-        camera="front_yard_side",
+        camera="front_yard",
         event_type="new",
         threat_level=2,
         zones=("front_yard",),
@@ -186,7 +191,7 @@ def test_daytime_garage_duplex_fails_closed_on_blocking_or_unknown_states(
         camera="garage",
         event_type="update",
         label="person",
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         dwell_seconds=5.0,
     )
     decision = evaluate_person_event(event, snap, cfg)
@@ -199,7 +204,7 @@ def test_daytime_garage_duplex_starts_and_stops(cfg: PerimeterConfig) -> None:
         event_id="ev-1",
         camera="garage",
         event_type="new",
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         dwell_seconds=1.5,
     )
     assert evaluate_person_event(too_short, snap, cfg).suppressed
@@ -208,7 +213,7 @@ def test_daytime_garage_duplex_starts_and_stops(cfg: PerimeterConfig) -> None:
         event_id="ev-2",
         camera="garage",
         event_type="update",
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         dwell_seconds=6.0,
         recognized_face="Alice",
     )
@@ -218,7 +223,7 @@ def test_daytime_garage_duplex_starts_and_stops(cfg: PerimeterConfig) -> None:
         event_id="ev-3",
         camera="garage",
         event_type="update",
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         dwell_seconds=4.0,
     )
     start_dec = evaluate_person_event(
@@ -248,7 +253,7 @@ def test_daytime_garage_duplex_starts_and_stops(cfg: PerimeterConfig) -> None:
         camera="garage",
         event_type="end",
         label="person",
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
     )
     stop_dec = evaluate_person_event(
         departed,
@@ -290,7 +295,7 @@ def test_l0_l1_l2_review_routing_and_speakerless_spillover(cfg: PerimeterConfig)
         camera="garage",
         event_type="end",
         threat_level=0,
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         objects=("person",),
         event_id="e0",
     )
@@ -312,15 +317,15 @@ def test_l0_l1_l2_review_routing_and_speakerless_spillover(cfg: PerimeterConfig)
     assert pkg_dec.actions[0].priority == "normal"
     assert pkg_dec.actions[0].channels == ("mobile",)
 
-    # L1 on speakerless garage_side during daytime: notify only (no spillover)
+    # L1 on speakerless driveway_side during daytime: notify only (no spillover)
     l1_side = ReviewEvent(
         review_id="r1-day",
-        camera="garage_side",
+        camera="driveway_side",
         event_type="new",
         threat_level=1,
         title="Person probing vehicle",
         short_summary="Unknown person checked car handle",
-        zones=("Driveway_Area",),
+        zones=("driveway_approach",),
         event_id="e1d",
     )
     dec_day = evaluate_review(l1_side, day_snap, cfg)
@@ -374,17 +379,17 @@ def test_l0_l1_l2_review_routing_and_speakerless_spillover(cfg: PerimeterConfig)
     lights = [a for a in dec_l2.actions if isinstance(a, LightAction)]
     assert len(lights) == 1
     assert lights[0].area_id == "exterior"
-    assert lights[0].warm_leds_switch == "switch.perimeter_warm_leds"
+    assert lights[0].warm_leds_switch == "switch.exterior_floodlights"
 
 
 def test_delivery_and_arrival_context(cfg: PerimeterConfig) -> None:
     snap = _daytime_clear_snapshot()
     arrival = PersonEvent(
         event_id="ev-arr",
-        camera="garage_side",
+        camera="driveway_side",
         event_type="new",
         label="amazon",
-        zones=("Driveway_Area",),
+        zones=("driveway_approach",),
         license_plate="ABC123",
     )
     arr_dec = evaluate_person_event(arrival, snap, cfg)
@@ -396,7 +401,7 @@ def test_delivery_and_arrival_context(cfg: PerimeterConfig) -> None:
     # Street-only vehicle ignored
     road_arr = PersonEvent(
         event_id="ev-road",
-        camera="garage_side",
+        camera="driveway_side",
         event_type="new",
         label="car",
         zones=("road",),
@@ -406,7 +411,7 @@ def test_delivery_and_arrival_context(cfg: PerimeterConfig) -> None:
     # Daytime delivery courtesy announce
     deliv = PersonEvent(
         event_id="ev-ups",
-        camera="front_yard_side",
+        camera="front_yard",
         event_type="new",
         label="ups",
         zones=("front_yard",),
@@ -457,7 +462,14 @@ async def test_notifier_dedupes_and_formats_urls(cfg: PerimeterConfig) -> None:
     calls: list[tuple[str, str, str, dict[str, object] | None]] = []
 
     class FakeHA:
-        async def send_notification(self, service_name, *, title, message, data=None):
+        async def send_notification(
+            self,
+            service_name: str,
+            *,
+            title: str,
+            message: str,
+            data: dict[str, object] | None = None,
+        ) -> None:
             calls.append((service_name, title, message, data))
 
     notifier = PerimeterNotifier(FakeHA(), cfg.notifications)  # type: ignore[arg-type]
@@ -475,7 +487,7 @@ async def test_notifier_dedupes_and_formats_urls(cfg: PerimeterConfig) -> None:
     assert await notifier.dispatch(action) is True
     assert await notifier.dispatch(action) is False
     assert len(calls) == 2
-    assert calls[0][0] == "notify.mobile_app_owner_phone"
+    assert calls[0][0] == "notify.mobile_app_resident"
     assert calls[0][3] is not None
     assert calls[0][3]["image"] == "/api/frigate/notifications/evt-123/snapshot.jpg"
     assert "Clip: /api/frigate/notifications/evt-123/clip.mp4" in calls[1][2]
@@ -499,7 +511,7 @@ def test_review_empty_zones_fails_closed_and_end_ignored(cfg: PerimeterConfig) -
         camera="garage",
         event_type="end",
         threat_level=1,
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         event_id="e-end1",
     )
     assert evaluate_review(end_l1, night_snap, cfg).suppressed
@@ -509,7 +521,7 @@ def test_review_empty_zones_fails_closed_and_end_ignored(cfg: PerimeterConfig) -
         camera="garage",
         event_type="end",
         threat_level=2,
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         event_id="e-end2",
     )
     assert evaluate_review(end_l2, night_snap, cfg).suppressed
@@ -581,7 +593,7 @@ async def test_supervisor_review_dedupe_and_escalation(cfg: PerimeterConfig) -> 
     supervisor = PerimeterSupervisor(Settings(ha_url="", mqtt_host=""), cfg)
     executed: list[tuple[object, ...]] = []
 
-    async def fake_execute(actions):
+    async def fake_execute(actions: tuple[object, ...]) -> None:
         executed.append(actions)
 
     supervisor._execute_actions_locked = fake_execute  # type: ignore[method-assign]
@@ -594,7 +606,7 @@ async def test_supervisor_review_dedupe_and_escalation(cfg: PerimeterConfig) -> 
         camera="garage",
         event_type="new",
         threat_level=1,
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         event_id="ev-esc",
     )
     await supervisor._on_review(rev_l1)
@@ -606,7 +618,7 @@ async def test_supervisor_review_dedupe_and_escalation(cfg: PerimeterConfig) -> 
         camera="garage",
         event_type="update",
         threat_level=2,
-        zones=("Driveway_Parking",),
+        zones=("driveway",),
         event_id="ev-esc",
     )
     await supervisor._on_review(rev_l2)  # L1 -> L2 allowed
@@ -615,3 +627,216 @@ async def test_supervisor_review_dedupe_and_escalation(cfg: PerimeterConfig) -> 
     await supervisor.voice_client.aclose()
     await supervisor.stt_client.aclose()
     await supervisor.ha_client.aclose()
+
+
+async def test_execute_actions_revalidates_toggles_and_hydration_before_writes(
+    cfg: PerimeterConfig,
+) -> None:
+    ha_calls: list[str] = []
+    voice_calls: list[str] = []
+
+    def ha_handler(request: httpx.Request) -> httpx.Response:
+        ha_calls.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json=[])
+
+    def voice_handler(request: httpx.Request) -> httpx.Response:
+        voice_calls.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json={"ok": True, "active_session_id": "sess-99"})
+
+    supervisor = PerimeterSupervisor(Settings(ha_url="", mqtt_host=""), cfg)
+    supervisor.ha_client = HomeAssistantClient(
+        "http://192.0.2.10:8123",
+        "test-token",
+        watched_entities=cfg.house.watched_entities(),
+        transport=httpx.MockTransport(ha_handler),
+    )
+    supervisor.notifier = PerimeterNotifier(supervisor.ha_client, cfg.notifications)
+    supervisor.voice_client = VoiceAgentClient(
+        "http://127.0.0.1:8189",
+        token="test-token",
+        transport=httpx.MockTransport(voice_handler),
+    )
+    supervisor.context_sync = ContextSync(supervisor.voice_client, cfg)
+
+    actions = (
+        NotifyAction(
+            tag="t1",
+            title="Alert",
+            message="Test",
+            priority="high",
+            channels=("mobile",),
+            camera="garage",
+        ),
+        LightAction(entity_ids=("light.exterior_driveway",)),
+        AnnounceAction(zone_id="front_yard", mode="verbatim", text="Hi"),
+        AnnounceAction(
+            zone_id="front_yard",
+            mode="verbatim",
+            text="Delivery",
+            required_toggle="delivery_announce_enabled",
+        ),
+        SetContextAction(key="driveway_arrival", note="car entered"),
+        StartVoiceSessionAction(
+            zone_id="garage",
+            event_id="ev-1",
+            trigger_reason="driveway_person_dwell",
+        ),
+    )
+
+    # 1. Hydrated=False even with store populated -> ZERO writes
+    t = cfg.house.toggles
+    for ent in (
+        t.notifications_enabled,
+        t.lighting_enabled,
+        t.front_yard_announce_enabled,
+        t.delivery_announce_enabled,
+        t.garage_voice_enabled,
+    ):
+        supervisor.ha_client.store.update(ent, "on")
+    supervisor.ha_client._hydrated = False
+    await supervisor._execute_actions_locked(actions)
+    assert ha_calls == []
+    assert voice_calls == []
+    assert supervisor.metrics.actions_suppressed == len(actions)
+
+    # 2. Hydrated=True, toggles flipped OFF mid-flight -> ZERO writes
+    supervisor.ha_client._hydrated = True
+    for ent in (
+        t.notifications_enabled,
+        t.lighting_enabled,
+        t.front_yard_announce_enabled,
+        t.delivery_announce_enabled,
+        t.garage_voice_enabled,
+    ):
+        supervisor.ha_client.store.update(ent, "off")
+    await supervisor._execute_actions_locked(actions)
+    assert ha_calls == []
+    assert voice_calls == []
+    assert supervisor.metrics.actions_suppressed == len(actions) * 2
+
+    # 3. StopVoiceSessionAction safety teardown still executes even when toggles are OFF
+    supervisor._active_session_id = "sess-99"
+    supervisor._active_voice_zone = "garage"
+    await supervisor._execute_actions_locked(
+        (StopVoiceSessionAction(session_id="sess-99", reason="garage_door_opened"),)
+    )
+    assert voice_calls == ["DELETE /v1/sessions/sess-99"]
+    assert supervisor._active_session_id is None
+
+    await supervisor.voice_client.aclose()
+    await supervisor.stt_client.aclose()
+    await supervisor.ha_client.aclose()
+
+
+async def test_ha_state_queue_overflow_retains_newest_and_coalesces(
+    cfg: PerimeterConfig,
+) -> None:
+    received: list[tuple[str, str | None, str | None]] = []
+
+    async def on_change(entity_id: str, old: str | None, new: str | None) -> None:
+        received.append((entity_id, old, new))
+
+    client = HomeAssistantClient(
+        "http://192.0.2.10:8123",
+        "dummy-token",
+        watched_entities=[
+            "sensor.a",
+            "sensor.b",
+            cfg.house.garage_door_entity,
+            cfg.house.toggles.garage_voice_enabled,
+        ],
+        on_state_change=on_change,
+        dispatch_queue_size=2,
+    )
+
+    # Enqueue 4 distinct entities while worker is not running -> queue holds 2 newest!
+    for entity_id, state in (
+        ("sensor.a", "1"),
+        ("sensor.b", "2"),
+        (cfg.house.garage_door_entity, "opening"),
+        (cfg.house.garage_door_entity, "open"),  # coalesced into existing garage_door entry
+        (cfg.house.toggles.garage_voice_enabled, "off"),
+    ):
+        await client.handle_ws_message(
+            {
+                "type": "event",
+                "event": {
+                    "event_type": "state_changed",
+                    "data": {
+                        "entity_id": entity_id,
+                        "new_state": {"state": state},
+                    },
+                },
+            }
+        )
+
+    assert client.dispatch_dropped == 2  # sensor.a and sensor.b evicted (oldest)
+    stop_event = asyncio.Event()
+    worker = asyncio.create_task(client._run_dispatch_worker(stop_event))
+    await asyncio.sleep(0.05)
+    stop_event.set()
+    await asyncio.wait_for(worker, timeout=2.0)
+
+    assert received == [
+        (cfg.house.garage_door_entity, None, "open"),
+        (cfg.house.toggles.garage_voice_enabled, None, "off"),
+    ]
+    await client.aclose()
+
+
+async def test_readyz_requires_both_ha_connected_and_hydrated(cfg: PerimeterConfig) -> None:
+    app = create_app(
+        settings=Settings(ha_url="http://192.0.2.10:8123", mqtt_host="192.0.2.20"),
+        config=cfg,
+    )
+    supervisor: PerimeterSupervisor = app.state.supervisor
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Connected=True, Hydrated=False -> 503
+        supervisor.ha_client._connected = True
+        supervisor.ha_client._hydrated = False
+        supervisor.mqtt._connected = True
+        resp = await client.get("/readyz")
+        assert resp.status_code == 503
+        assert resp.json()["ok"] is False
+        assert resp.json()["ha_connected"] is True
+        assert resp.json()["ha_hydrated"] is False
+
+        # Connected=True, Hydrated=True, MQTT=True -> 200
+        supervisor.ha_client._hydrated = True
+        resp_ok = await client.get("/readyz")
+        assert resp_ok.status_code == 200
+        assert resp_ok.json()["ok"] is True
+
+    await supervisor.voice_client.aclose()
+    await supervisor.stt_client.aclose()
+    await supervisor.ha_client.aclose()
+
+
+async def test_context_sync_logs_redact_license_plate(
+    cfg: PerimeterConfig,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "detail": "ok"})
+
+    voice = VoiceAgentClient(
+        "http://127.0.0.1:8189",
+        token="test-token",
+        transport=httpx.MockTransport(handler),
+    )
+    sync = ContextSync(voice, cfg)
+    raw_plate = "7XYZ999"
+    with caplog.at_level(logging.INFO, logger="home_perimeter_agent.triage.context_sync"):
+        await sync.push_driveway_arrival(f"car entered driveway plate={raw_plate}")
+
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert raw_plate not in logs
+    assert "plate_present=True" in logs
+    await voice.aclose()
+
+
+def test_default_config_path_aligned_and_missing_raises(tmp_path: Path) -> None:
+    assert Settings(_env_file=None).perimeter_config_path == Path("config/perimeter.yaml")  # type: ignore[call-arg]
+    with pytest.raises(FileNotFoundError, match="PERIMETER_CONFIG_PATH"):
+        load_perimeter_config(tmp_path / "missing.yaml")

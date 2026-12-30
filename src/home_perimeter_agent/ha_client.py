@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -123,9 +124,9 @@ class HomeAssistantClient:
         self._connected = False
         self._hydrated = False
         self._msg_id = 1
-        self._dispatch_queue: asyncio.Queue[tuple[str, str | None, str | None]] = asyncio.Queue(
-            maxsize=dispatch_queue_size
-        )
+        self._dispatch_queue_size = max(1, dispatch_queue_size)
+        self._pending_updates: OrderedDict[str, tuple[str | None, str | None]] = OrderedDict()
+        self._dispatch_ready = asyncio.Event()
         self._dispatch_dropped = 0
 
     @property
@@ -181,13 +182,17 @@ class HomeAssistantClient:
 
     async def _run_dispatch_worker(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
-            try:
-                entity_id, old_state, new_state = await asyncio.wait_for(
-                    self._dispatch_queue.get(),
-                    timeout=1.0,
-                )
-            except TimeoutError:
+            if not self._pending_updates:
+                self._dispatch_ready.clear()
+                try:
+                    await asyncio.wait_for(self._dispatch_ready.wait(), timeout=1.0)
+                except TimeoutError:
+                    continue
+            if not self._pending_updates:
                 continue
+            entity_id, (old_state, new_state) = self._pending_updates.popitem(last=False)
+            if not self._pending_updates:
+                self._dispatch_ready.clear()
             if self._on_state_change is None:
                 continue
             try:
@@ -271,11 +276,21 @@ class HomeAssistantClient:
     ) -> None:
         if self._on_state_change is None:
             return
-        try:
-            self._dispatch_queue.put_nowait((entity_id, old_state, new_state))
-        except asyncio.QueueFull:
-            self._dispatch_dropped += 1
-            LOGGER.warning("HA state-change dispatch queue full; dropped update for %s", entity_id)
+        if entity_id in self._pending_updates:
+            first_old, _prev_new = self._pending_updates[entity_id]
+            self._pending_updates[entity_id] = (first_old, new_state)
+            self._pending_updates.move_to_end(entity_id)
+        else:
+            if len(self._pending_updates) >= self._dispatch_queue_size:
+                evicted_entity, _ = self._pending_updates.popitem(last=False)
+                self._dispatch_dropped += 1
+                LOGGER.warning(
+                    "HA state-change dispatch queue full; evicted oldest update for %s to retain %s",
+                    evicted_entity,
+                    entity_id,
+                )
+            self._pending_updates[entity_id] = (old_state, new_state)
+        self._dispatch_ready.set()
 
     async def handle_ws_message(
         self,

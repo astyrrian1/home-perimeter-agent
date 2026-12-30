@@ -1,5 +1,5 @@
 # Example perimeter configuration for home-perimeter-agent.
-# Copy to perimeter.yaml (gitignored) and replace RFC 5737 placeholder addresses.
+# Copy to config/perimeter.yaml (gitignored) and replace RFC 5737 placeholder addresses.
 
 house:
   alarm_entity: alarm_control_panel.home_alarm
@@ -7,11 +7,11 @@ house:
   guest_mode_entity: input_boolean.guest_mode
   party_mode_entity: input_boolean.party_mode
   quiet_hours_entity: schedule.quiet_hours
-  housekeeper_timer_entity: timer.housekeeper
+  housekeeper_timer_entity: timer.service_visitor
   garage_door_entity: cover.garage_door
   secondary_garage_door_entity: cover.secondary_garage_door
   front_gate_entity: lock.front_gate
-  warm_leds_switch_entity: switch.perimeter_warm_leds
+  warm_leds_switch_entity: switch.exterior_floodlights
   exterior_lights_area_id: exterior
 
   # Opt-in safety/feature toggles — every toggle fails closed when off/unknown/unavailable.
@@ -24,8 +24,8 @@ house:
     audio_sentinel_enabled: input_boolean.perimeter_audio_sentinel_enabled
 
 notifications:
-  mobile_service: notify.mobile_app_owner_phone
-  signal_service: notify.signal
+  mobile_service: notify.mobile_app_resident
+  signal_service: notify.secondary_alert
   frigate_proxy_base: /api/frigate/notifications
   dedupe_window_seconds: 120
   include_package_l0_cameras:
@@ -66,7 +66,7 @@ cameras:
     duplex_allowed: false  # Managed directly by home-voice-agent button/person flow
     private_zones:
       - porch
-      - entry_sidewalk
+      - entry_walkway
     audio:
       enabled: false
 
@@ -77,7 +77,7 @@ cameras:
     duplex_allowed: true
     min_dwell_seconds: 3.0
     private_zones:
-      - Driveway_Parking
+      - driveway
       - side_yard
     exterior_light_entity: light.exterior_driveway
     audio:
@@ -85,9 +85,9 @@ cameras:
       always_on: false
       rtsp_url: rtsp://198.51.100.10:8554/garage_sub1
 
-  front_yard_side:
+  front_yard:
     display_name: Front Yard
-    voice_zone: front_yard_side
+    voice_zone: front_yard
     has_speaker: true
     duplex_allowed: false
     private_zones:
@@ -97,29 +97,29 @@ cameras:
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/front_yard_side_sub1
+      rtsp_url: rtsp://198.51.100.10:8554/front_yard_sub1
 
-  garage_side:
+  driveway_side:
     display_name: Side Driveway
     has_speaker: false
     spillover_zone: garage
     spillover_on_night_or_armed: true
     private_zones:
-      - Driveway_Area
+      - driveway_approach
     arrival_context_source: true
     exterior_light_entity: light.exterior_driveway
     audio:
       enabled: true
       always_on: false
-      rtsp_url: rtsp://198.51.100.10:8554/garage_side_sub1
+      rtsp_url: rtsp://198.51.100.10:8554/driveway_side_sub1
 
   side_yard:
     display_name: Side Yard
     has_speaker: false
-    spillover_zone: front_yard_side
+    spillover_zone: front_yard
     spillover_on_night_or_armed: true
     private_zones:
-      - person_autotrack
+      - side_walkway
     audio:
       enabled: true
       always_on: false
@@ -128,7 +128,7 @@ cameras:
   backyard:
     display_name: Backyard
     has_speaker: false
-    spillover_zone: front_yard_side
+    spillover_zone: front_yard
     spillover_on_night_or_armed: false
     private_zones: []
     exterior_light_entity: light.exterior_backyard

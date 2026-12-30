@@ -134,6 +134,18 @@ class GraniteSttClient:
             await self._client.aclose()
             self._client = None
 
+    async def _is_doorbell_busy(self) -> bool:
+        if self._doorbell_busy_check is None:
+            return False
+        try:
+            return bool(await self._doorbell_busy_check())
+        except Exception as exc:
+            LOGGER.warning(
+                "Doorbell duplex safety check failed (%s); failing closed and deferring STT",
+                exc,
+            )
+            return True
+
     async def transcribe_and_gate(self, pcm16_16k: bytes) -> TranscriptionResult:
         if not pcm16_16k:
             return TranscriptionResult(
@@ -145,7 +157,7 @@ class GraniteSttClient:
                 reason="empty_audio",
             )
 
-        if self._doorbell_busy_check is not None and await self._doorbell_busy_check():
+        if await self._is_doorbell_busy():
             return TranscriptionResult(
                 accepted=False,
                 transcript="",
@@ -158,7 +170,7 @@ class GraniteSttClient:
         body, content_type = encode_pcm_multipart(self._model_id, pcm16_16k)
         async with self._semaphore:
             # Re-check after acquiring semaphore in case a doorbell turn started while queued.
-            if self._doorbell_busy_check is not None and await self._doorbell_busy_check():
+            if await self._is_doorbell_busy():
                 return TranscriptionResult(
                     accepted=False,
                     transcript="",
