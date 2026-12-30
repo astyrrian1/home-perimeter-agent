@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,7 +21,13 @@ from .audio_sentinel.stream_worker import CameraAudioStreamWorker
 from .audio_sentinel.stt_client import GraniteSttClient
 from .audio_sentinel.vad import try_create_silero_vad_gate
 from .ha_client import HomeAssistantClient
-from .settings import PerimeterConfig, Settings, load_perimeter_config
+from .settings import (
+    PerimeterConfig,
+    PerimeterTemplatesConfig,
+    Settings,
+    load_perimeter_config,
+    load_templates_config,
+)
 from .triage.context_sync import ContextSync
 from .triage.mqtt_consumer import FrigateMqttConsumer
 from .triage.notifier import PerimeterNotifier
@@ -117,9 +125,15 @@ class AgentMetrics:
 class PerimeterSupervisor:
     """Coordinates HA WS mirror, MQTT triage, audio sentinel workers, and actions."""
 
-    def __init__(self, settings: Settings, cfg: PerimeterConfig) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        cfg: PerimeterConfig,
+        templates: PerimeterTemplatesConfig | None = None,
+    ) -> None:
         self.settings = settings
         self.cfg = cfg
+        self.templates = templates or PerimeterTemplatesConfig()
         self.metrics = AgentMetrics()
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
@@ -264,7 +278,7 @@ class PerimeterSupervisor:
 
     async def _on_review(self, event: ReviewEvent) -> None:
         self.metrics.reviews_received += 1
-        decision = evaluate_review(event, self.snapshot(), self.cfg)
+        decision = evaluate_review(event, self.snapshot(), self.cfg, templates=self.templates)
         if decision.suppressed or not decision.actions:
             self.metrics.actions_suppressed += 1
             return
@@ -286,6 +300,7 @@ class PerimeterSupervisor:
                 active_session_id=self._active_session_id,
                 active_voice_zone=self._active_voice_zone,
                 arrival_context=self._last_arrival_context,
+                templates=self.templates,
             )
             if decision.suppressed or not decision.actions:
                 self.metrics.actions_suppressed += 1
@@ -326,7 +341,7 @@ class PerimeterSupervisor:
 
         self.metrics.audio_anomalies += 1
         self.audio_publisher.publish_anomaly(event)
-        decision = evaluate_audio_anomaly(event, snap, self.cfg)
+        decision = evaluate_audio_anomaly(event, snap, self.cfg, templates=self.templates)
         if decision.suppressed:
             self.metrics.actions_suppressed += 1
         await self._execute_actions(decision.actions)
@@ -429,14 +444,70 @@ class PerimeterSupervisor:
                 LOGGER.exception("Failed executing perimeter action: %s", type(action).__name__)
 
 
+def _redact_secret(value: str) -> str:
+    return "***REDACTED***" if value else ""
+
+
+def run_config_check(settings: Settings | None = None) -> int:
+    """Validate Settings, PerimeterConfig, and optional templates.toml; print redacted JSON."""
+    cfg_settings: Settings | None = settings
+    try:
+        if cfg_settings is None:
+            cfg_settings = Settings()
+        perimeter_cfg = load_perimeter_config(cfg_settings.perimeter_config_path)
+        templates_path = cfg_settings.resolved_templates_path()
+        templates_cfg = load_templates_config(templates_path)
+    except Exception as exc:
+        err_msg = str(exc)
+        if cfg_settings is not None:
+            for secret in (
+                cfg_settings.ha_token.get_secret_value(),
+                cfg_settings.mqtt_password.get_secret_value(),
+                cfg_settings.event_api_token.get_secret_value(),
+            ):
+                if secret:
+                    err_msg = err_msg.replace(secret, "***REDACTED***")
+        print(json.dumps({"ok": False, "error": err_msg}, indent=2), file=sys.stderr)
+        return 1
+
+    summary = {
+        "ok": True,
+        "listen_host": cfg_settings.listen_host,
+        "listen_port": cfg_settings.listen_port,
+        "log_level": cfg_settings.log_level,
+        "overlay_dir": str(cfg_settings.overlay_dir) if cfg_settings.overlay_dir else None,
+        "perimeter_config_path": str(cfg_settings.perimeter_config_path),
+        "templates_path": str(templates_path) if templates_path else None,
+        "ha_url": cfg_settings.ha_url,
+        "ha_token": _redact_secret(cfg_settings.ha_token.get_secret_value()),
+        "mqtt_host": cfg_settings.mqtt_host,
+        "mqtt_port": cfg_settings.mqtt_port,
+        "mqtt_username": cfg_settings.mqtt_username,
+        "mqtt_password": _redact_secret(cfg_settings.mqtt_password.get_secret_value()),
+        "event_api_token": _redact_secret(cfg_settings.event_api_token.get_secret_value()),
+        "cameras": sorted(perimeter_cfg.cameras.keys()),
+        "watched_entities_count": len(perimeter_cfg.house.watched_entities()),
+        "templates_loaded": templates_path is not None,
+        "audio_alert_title_prefix": templates_cfg.audio_alert_title_prefix,
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def create_app(
     *,
     settings: Settings | None = None,
     config: PerimeterConfig | None = None,
+    templates: PerimeterTemplatesConfig | None = None,
 ) -> FastAPI:
     cfg_settings = settings or Settings()
     perimeter_cfg = config or load_perimeter_config(cfg_settings.perimeter_config_path)
-    supervisor = PerimeterSupervisor(cfg_settings, perimeter_cfg)
+    perimeter_templates = (
+        templates
+        if templates is not None
+        else load_templates_config(cfg_settings.resolved_templates_path())
+    )
+    supervisor = PerimeterSupervisor(cfg_settings, perimeter_cfg, templates=perimeter_templates)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -488,7 +559,10 @@ def create_app(
     return app
 
 
-def cli() -> None:
+def cli(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if args and args[0] == "config-check":
+        raise SystemExit(run_config_check())
     settings = Settings()
     logging.basicConfig(
         level=settings.log_level.upper(),

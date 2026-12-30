@@ -13,10 +13,21 @@ from ..ha_client import (
     is_strictly_open,
     normalize_state,
 )
-from ..settings import CameraConfig, PerimeterConfig
+from ..settings import CameraConfig, PerimeterConfig, PerimeterTemplatesConfig
 from ..voice_agent_client import AnnounceMode, AnnounceTone, IfBusyMode
 
 Priority = Literal["normal", "high", "critical"]
+
+_DEFAULT_TEMPLATES = PerimeterTemplatesConfig()
+
+
+class _SafeFormatDict(dict[str, str]):
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
+def _render_template(template: str, **values: str) -> str:
+    return template.format_map(_SafeFormatDict(values))
 
 
 @dataclass(frozen=True)
@@ -322,8 +333,11 @@ def evaluate_review(
     event: ReviewEvent,
     snapshot: HouseSnapshot,
     cfg: PerimeterConfig,
+    *,
+    templates: PerimeterTemplatesConfig | None = None,
 ) -> PolicyDecision:
     """Route Frigate 0.18 review.genai L0/L1/L2 events deterministically."""
+    tpl = templates or _DEFAULT_TEMPLATES
     cam = cfg.cameras.get(event.camera)
     if cam is None:
         return PolicyDecision(reason="unknown_camera", suppressed=True)
@@ -393,10 +407,7 @@ def evaluate_review(
                 AnnounceAction(
                     zone_id=target_zone,
                     mode="styled",
-                    directive=(
-                        f"Calmly and firmly warn the person near {display} that cameras are "
-                        "recording and the owners have been notified."
-                    ),
+                    directive=_render_template(tpl.night_deterrence_directive, display=display),
                     tone="firm",
                     include_snapshot=True,
                     context=message[:300],
@@ -437,10 +448,7 @@ def evaluate_review(
             AnnounceAction(
                 zone_id=target_zone,
                 mode="styled",
-                directive=(
-                    f"Issue a firm deterrence warning at {display}: leave the property "
-                    "immediately, cameras are recording, and owners are alerted."
-                ),
+                directive=_render_template(tpl.critical_deterrence_directive, display=display),
                 tone="firm",
                 include_snapshot=True,
                 context=message[:300],
@@ -469,8 +477,10 @@ def evaluate_person_event(
     active_session_id: str | None = None,
     active_voice_zone: str | None = None,
     arrival_context: str = "",
+    templates: PerimeterTemplatesConfig | None = None,
 ) -> PolicyDecision:
     """Route low-latency Frigate person/delivery/vehicle events."""
+    tpl = templates or _DEFAULT_TEMPLATES
     cam = cfg.cameras.get(event.camera)
     if cam is None:
         return PolicyDecision(reason="unknown_camera", suppressed=True)
@@ -539,7 +549,7 @@ def evaluate_person_event(
                 AnnounceAction(
                     zone_id=cam.voice_zone,
                     mode="verbatim",
-                    text=f"Thank you for the {carrier} delivery. You can leave the package by the door.",
+                    text=_render_template(tpl.delivery_greeting, carrier=carrier),
                     tone="friendly",
                     if_busy="skip",
                     event_id=event.event_id,
@@ -566,9 +576,8 @@ def evaluate_person_event(
                 AnnounceAction(
                     zone_id=target_zone,
                     mode="styled",
-                    directive=(
-                        f"Firmly let the visitor near {cam.display_name} know cameras are "
-                        "recording and the owners are being notified."
+                    directive=_render_template(
+                        tpl.night_deterrence_directive, display=cam.display_name
                     ),
                     tone="firm",
                     include_snapshot=True,
@@ -653,8 +662,11 @@ def evaluate_audio_anomaly(
     event: AudioAnomalyEvent,
     snapshot: HouseSnapshot,
     cfg: PerimeterConfig,
+    *,
+    templates: PerimeterTemplatesConfig | None = None,
 ) -> PolicyDecision:
     """Route verified (>= 2 real lexical words) audio anomalies."""
+    tpl = templates or _DEFAULT_TEMPLATES
     if not snapshot.toggles.can_audio_sentinel():
         return PolicyDecision(reason="audio_sentinel_toggle_off", suppressed=True)
     cam = cfg.cameras.get(event.camera)
@@ -668,7 +680,7 @@ def evaluate_audio_anomaly(
         actions.append(
             NotifyAction(
                 tag=f"perimeter-audio-{event.camera}",
-                title=f"[{cam.display_name} Audio]",
+                title=f"[{cam.display_name} {tpl.audio_alert_title_prefix}]",
                 message=f"Heard: '{event.transcript}' ({event.duration_ms} ms)",
                 priority="high",
                 channels=("mobile", "signal"),

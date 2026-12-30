@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -150,6 +151,23 @@ class PerimeterConfig(BaseModel):
         return "front_yard_announce_enabled"
 
 
+class PerimeterTemplatesConfig(BaseModel):
+    """Optional text/directive overrides loaded from <overlay_dir>/templates.toml."""
+
+    delivery_greeting: str = (
+        "Thank you for the {carrier} delivery. You can leave the package by the door."
+    )
+    night_deterrence_directive: str = (
+        "Calmly and firmly warn the person near {display} that cameras are "
+        "recording and the owners have been notified."
+    )
+    critical_deterrence_directive: str = (
+        "Issue a firm deterrence warning at {display}: leave the property "
+        "immediately, cameras are recording, and owners are alerted."
+    )
+    audio_alert_title_prefix: str = "Audio Alert"
+
+
 class Settings(BaseSettings):
     """Environment-driven runtime settings (secrets never stored in YAML)."""
 
@@ -158,12 +176,14 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     listen_host: str = "127.0.0.1"
     listen_port: int = Field(default=8191, ge=1, le=65535)
     log_level: str = "INFO"
 
+    overlay_dir: Path | None = Field(default=None, validation_alias="PERIMETER_OVERLAY_DIR")
     perimeter_config_path: Path = Path("config/perimeter.yaml")
     silero_vad_model_path: Path | None = None
 
@@ -177,6 +197,28 @@ class Settings(BaseSettings):
     mqtt_client_id: str = "home-perimeter-agent"
 
     event_api_token: SecretStr = SecretStr("")
+
+    @field_validator("overlay_dir", mode="before")
+    @classmethod
+    def _empty_overlay_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _apply_overlay_defaults(self) -> Settings:
+        if self.overlay_dir is not None and "perimeter_config_path" not in self.model_fields_set:
+            candidate = self.overlay_dir / "perimeter.yaml"
+            if candidate.is_file():
+                self.perimeter_config_path = candidate
+        return self
+
+    def resolved_templates_path(self) -> Path | None:
+        """Return <overlay_dir>/templates.toml when present."""
+        if self.overlay_dir is None:
+            return None
+        candidate = self.overlay_dir / "templates.toml"
+        return candidate if candidate.is_file() else None
 
 
 def load_perimeter_config(path: Path) -> PerimeterConfig:
@@ -192,3 +234,13 @@ def load_perimeter_config(path: Path) -> PerimeterConfig:
     if not isinstance(raw, dict):
         raise ValueError(f"Perimeter config root must be a mapping: {path}")
     return PerimeterConfig.model_validate(raw)
+
+
+def load_templates_config(path: Path | None) -> PerimeterTemplatesConfig:
+    """Load and validate optional templates.toml overrides, or return defaults."""
+    if path is None:
+        return PerimeterTemplatesConfig()
+    if not path.is_file():
+        raise FileNotFoundError(f"Templates config not found: {path}")
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    return PerimeterTemplatesConfig.model_validate(raw)
