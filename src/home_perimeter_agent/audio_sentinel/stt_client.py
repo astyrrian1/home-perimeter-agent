@@ -108,6 +108,7 @@ class GraniteSttClient:
         timeout_seconds: float = 10.0,
         min_words: int = 2,
         doorbell_busy_check: Callable[[], Awaitable[bool]] | None = None,
+        doorbell_busy_fresh_check: Callable[[], Awaitable[bool]] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -115,6 +116,7 @@ class GraniteSttClient:
         self._timeout = httpx.Timeout(timeout_seconds)
         self._min_words = min_words
         self._doorbell_busy_check = doorbell_busy_check
+        self._doorbell_busy_fresh_check = doorbell_busy_fresh_check
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         # Granite runs with resident_requests=1; serialize all audio clips.
@@ -139,11 +141,16 @@ class GraniteSttClient:
             await self._client.aclose()
             self._client = None
 
-    async def _is_doorbell_busy(self) -> bool:
-        if self._doorbell_busy_check is None:
+    async def _is_doorbell_busy(self, *, fresh: bool = False) -> bool:
+        check = (
+            self._doorbell_busy_fresh_check
+            if (fresh and self._doorbell_busy_fresh_check is not None)
+            else self._doorbell_busy_check
+        )
+        if check is None:
             return False
         try:
-            return bool(await self._doorbell_busy_check())
+            return bool(await check())
         except Exception as exc:
             LOGGER.warning(
                 "Doorbell duplex safety check failed (%s); failing closed and deferring STT",
@@ -162,7 +169,7 @@ class GraniteSttClient:
                 reason="empty_audio",
             )
 
-        if await self._is_doorbell_busy():
+        if await self._is_doorbell_busy(fresh=False):
             return TranscriptionResult(
                 accepted=False,
                 transcript="",
@@ -174,8 +181,8 @@ class GraniteSttClient:
 
         body, content_type = encode_pcm_multipart(self._model_id, pcm16_16k)
         async with self._semaphore:
-            # Re-check after acquiring semaphore in case a doorbell turn started while queued.
-            if await self._is_doorbell_busy():
+            # Re-check fresh (uncached) after acquiring semaphore in case a doorbell turn started.
+            if await self._is_doorbell_busy(fresh=True):
                 return TranscriptionResult(
                     accepted=False,
                     transcript="",
@@ -186,11 +193,29 @@ class GraniteSttClient:
                 )
             t0 = time.perf_counter()
             try:
-                resp = await self._get_client().post(
-                    "/v1/audio/transcriptions",
-                    content=body,
-                    headers={"Content-Type": content_type},
-                )
+                client = self._get_client()
+                try:
+                    resp = await client.post(
+                        "/v1/audio/transcriptions",
+                        content=body,
+                        headers={"Content-Type": content_type},
+                    )
+                except httpx.RemoteProtocolError as exc:
+                    if await self._is_doorbell_busy(fresh=True):
+                        return TranscriptionResult(
+                            accepted=False,
+                            transcript="",
+                            raw_text="",
+                            words=(),
+                            latency_ms=0.0,
+                            reason="deferred_doorbell_active",
+                        )
+                    LOGGER.debug("Retrying Granite STT after stale keepalive error: %s", exc)
+                    resp = await client.post(
+                        "/v1/audio/transcriptions",
+                        content=body,
+                        headers={"Content-Type": content_type},
+                    )
                 resp.raise_for_status()
                 payload = resp.json()
             except (httpx.HTTPError, ValueError) as exc:

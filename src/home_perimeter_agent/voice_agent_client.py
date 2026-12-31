@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -79,12 +80,14 @@ class VoiceAgentClient:
         token: str = "",
         timeout_seconds: float = 10.0,
         zones_cache_seconds: float = 1.0,
+        on_duplex_check_error: Callable[[], None] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._token = token.strip()
         self._timeout = httpx.Timeout(timeout_seconds)
         self._zones_cache_seconds = zones_cache_seconds
+        self._on_duplex_check_error = on_duplex_check_error
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._zones_cache: tuple[float, ZoneListResponse] | None = None
@@ -100,9 +103,27 @@ class VoiceAgentClient:
                 base_url=self._base_url,
                 headers=self._headers(),
                 timeout=self._timeout,
+                limits=httpx.Limits(
+                    max_connections=8,
+                    max_keepalive_connections=4,
+                    keepalive_expiry=4.5,
+                ),
                 transport=self._transport,
             )
         return self._client
+
+    async def _request_with_stale_socket_retry(
+        self,
+        method: str,
+        url: str,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        client = self._get_client()
+        try:
+            return await client.request(method, url, **kwargs)
+        except httpx.RemoteProtocolError as exc:
+            LOGGER.debug("Retrying %s %s after stale keepalive error: %s", method, url, exc)
+            return await client.request(method, url, **kwargs)
 
     async def aclose(self) -> None:
         if self._client is not None:
@@ -119,13 +140,15 @@ class VoiceAgentClient:
         safe_key = quote(key, safe="")
         body = ContextUpdateRequest(note=note[:300], ttl_seconds=ttl_seconds)
         payload = body.model_dump(exclude_none=True)
-        resp = await self._get_client().put(f"/v1/context/{safe_key}", json=payload)
+        resp = await self._request_with_stale_socket_retry(
+            "PUT", f"/v1/context/{safe_key}", json=payload
+        )
         resp.raise_for_status()
         return EventActionResponse.model_validate(resp.json())
 
     async def delete_context(self, key: str) -> EventActionResponse:
         safe_key = quote(key, safe="")
-        resp = await self._get_client().delete(f"/v1/context/{safe_key}")
+        resp = await self._request_with_stale_socket_retry("DELETE", f"/v1/context/{safe_key}")
         resp.raise_for_status()
         return EventActionResponse.model_validate(resp.json())
 
@@ -210,7 +233,7 @@ class VoiceAgentClient:
             and (now - self._zones_cache[0]) < self._zones_cache_seconds
         ):
             return self._zones_cache[1]
-        resp = await self._get_client().get("/v1/zones")
+        resp = await self._request_with_stale_socket_retry("GET", "/v1/zones")
         resp.raise_for_status()
         parsed = ZoneListResponse.model_validate(resp.json())
         self._zones_cache = (now, parsed)
@@ -222,6 +245,8 @@ class VoiceAgentClient:
             zones = await self.get_zones(use_cache=use_cache)
             return bool(zones.active_session_id)
         except Exception as exc:
+            if self._on_duplex_check_error is not None:
+                self._on_duplex_check_error()
             LOGGER.warning(
                 "Unable to query /v1/zones for duplex status (%s); failing closed",
                 exc,
@@ -230,7 +255,7 @@ class VoiceAgentClient:
 
     async def healthcheck(self) -> bool:
         try:
-            resp = await self._get_client().get("/healthz")
+            resp = await self._request_with_stale_socket_retry("GET", "/healthz")
             return resp.status_code == 200
         except Exception:
             return False

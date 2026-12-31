@@ -217,7 +217,36 @@ def test_daytime_garage_duplex_starts_and_stops(cfg: PerimeterConfig) -> None:
         dwell_seconds=6.0,
         recognized_face="Alice",
     )
-    assert evaluate_person_event(recognized, snap, cfg).suppressed
+    # Fail-closed when recognized_residents allowlist is empty: Alice is NOT suppressed
+    assert evaluate_person_event(recognized, snap, cfg).suppressed is False
+    # Allowlisted resident matches case-insensitively with whitespace trimmed
+    cfg_with_alice = cfg.model_copy(update={"recognized_residents": ["alice"]})
+    assert (
+        evaluate_person_event(
+            PersonEvent(
+                event_id="ev-2b",
+                camera="garage",
+                event_type="update",
+                zones=("driveway",),
+                dwell_seconds=6.0,
+                recognized_face="  Alice  ",
+            ),
+            snap,
+            cfg_with_alice,
+        ).suppressed
+        is True
+    )
+    # Unlisted / ambiguous sub_labels never bypass deterrence
+    for bogus_label in ("Unknown", "delivery", "person"):
+        bogus_ev = PersonEvent(
+            event_id=f"ev-bogus-{bogus_label}",
+            camera="garage",
+            event_type="update",
+            zones=("driveway",),
+            dwell_seconds=6.0,
+            recognized_face=bogus_label,
+        )
+        assert evaluate_person_event(bogus_ev, snap, cfg_with_alice).suppressed is False
 
     qualifies = PersonEvent(
         event_id="ev-3",

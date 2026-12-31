@@ -75,6 +75,8 @@ class CameraAudioStreamWorker:
         )
         self._frame_buf = bytearray()
         self._frame_offset = 0
+        self.connected: bool = False
+        self.frames_received: int = 0
         self.segments_emitted = 0
         self.anomalies_emitted = 0
         self.stream_errors = 0
@@ -261,6 +263,7 @@ class CameraAudioStreamWorker:
             pending = bytearray()
             min_enqueue = self._min_enqueue_bytes
             next_window_check = time.monotonic() + _WINDOW_POLL_INTERVAL_SECONDS
+            self.connected = True
 
             for packet in container.demux(stream):
                 if session_stop.is_set():
@@ -268,6 +271,7 @@ class CameraAudioStreamWorker:
                 now = time.monotonic()
                 if now >= next_window_check:
                     if not self.active_window_open():
+                        self.connected = False
                         break
                     next_window_check = now + _WINDOW_POLL_INTERVAL_SECONDS
                 for frame in packet.decode():
@@ -278,12 +282,14 @@ class CameraAudioStreamWorker:
                             if len(pending) >= min_enqueue:
                                 chunk = bytes(pending)
                                 pending.clear()
+                                self.frames_received += 1
                                 with contextlib.suppress(RuntimeError):
                                     loop.call_soon_threadsafe(self._enqueue_frame, queue, chunk)
         except Exception as exc:
             self.stream_errors += 1
             LOGGER.warning("[audio:%s] RTSP reader exited: %s", self.camera, exc)
         finally:
+            self.connected = False
             if container is not None:
                 with contextlib.suppress(Exception):
                     container.close()

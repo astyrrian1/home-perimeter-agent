@@ -166,6 +166,11 @@ class HomeAssistantClient:
                 base_url=self._base_url,
                 headers=self._headers(),
                 timeout=self._timeout,
+                limits=httpx.Limits(
+                    max_connections=8,
+                    max_keepalive_connections=4,
+                    keepalive_expiry=4.5,
+                ),
                 transport=self._transport,
             )
         return self._client
@@ -342,10 +347,23 @@ class HomeAssistantClient:
         if not self._base_url or not self._token:
             LOGGER.warning("Skipping HA service %s.%s (HA_URL/HA_TOKEN unset)", domain, service)
             return
-        resp = await self._get_client().post(
-            f"/api/services/{domain}/{service}",
-            json=data,
-        )
+        client = self._get_client()
+        try:
+            resp = await client.post(
+                f"/api/services/{domain}/{service}",
+                json=data,
+            )
+        except httpx.RemoteProtocolError as exc:
+            LOGGER.debug(
+                "Retrying HA service %s.%s after stale keepalive error: %s",
+                domain,
+                service,
+                exc,
+            )
+            resp = await client.post(
+                f"/api/services/{domain}/{service}",
+                json=data,
+            )
         resp.raise_for_status()
 
     async def send_notification(

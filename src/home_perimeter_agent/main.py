@@ -8,7 +8,7 @@ import logging
 import math
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -147,8 +147,11 @@ class AgentMetrics:
     events_received: int = 0
     audio_anomalies: int = 0
     audio_stt_requests: int = 0
+    audio_stt_deferred: int = 0
+    audio_stt_errors: int = 0
     audio_stt_latency_ms_sum: float = 0.0
     audio_stt_latency_ms_last: float = 0.0
+    voice_duplex_check_errors: int = 0
     lpr_vlm_requests: int = 0
     lpr_vlm_retries: int = 0
     lpr_vlm_rescued: int = 0
@@ -166,14 +169,31 @@ class AgentMetrics:
         self.lpr_vlm_latency_ms_sum += latency_ms
         self.lpr_vlm_latency_ms_last = latency_ms
 
+    def record_duplex_check_error(self) -> None:
+        self.voice_duplex_check_errors += 1
+
     def record_stt_result(self, result: TranscriptionResult) -> None:
-        if result.reason == "deferred_doorbell_active" or result.reason == "empty_audio":
+        if result.reason == "empty_audio":
             return
+        if result.reason == "deferred_doorbell_active":
+            self.audio_stt_deferred += 1
+            return
+        if result.reason == "stt_error":
+            self.audio_stt_errors += 1
         self.audio_stt_requests += 1
         self.audio_stt_latency_ms_sum += result.latency_ms
         self.audio_stt_latency_ms_last = result.latency_ms
 
-    def render_prometheus(self, *, state_connected: bool, mqtt_connected: bool) -> str:
+    def render_prometheus(
+        self,
+        *,
+        state_connected: bool,
+        mqtt_connected: bool,
+        audio_workers: Sequence[CameraAudioStreamWorker] = (),
+    ) -> str:
+        def _esc_label(value: str) -> str:
+            return value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
         lines = [
             "# HELP perimeter_ha_connected State backend connection status (legacy alias).",
             "# TYPE perimeter_ha_connected gauge",
@@ -196,6 +216,15 @@ class AgentMetrics:
             "# HELP perimeter_audio_stt_requests_total Total STT transcription requests issued.",
             "# TYPE perimeter_audio_stt_requests_total counter",
             f"perimeter_audio_stt_requests_total {self.audio_stt_requests}",
+            "# HELP perimeter_audio_stt_deferred_total Total STT segments deferred because doorbell duplex check was active or failed closed.",
+            "# TYPE perimeter_audio_stt_deferred_total counter",
+            f"perimeter_audio_stt_deferred_total {self.audio_stt_deferred}",
+            "# HELP perimeter_audio_stt_errors_total Total STT transcription errors.",
+            "# TYPE perimeter_audio_stt_errors_total counter",
+            f"perimeter_audio_stt_errors_total {self.audio_stt_errors}",
+            "# HELP perimeter_voice_duplex_check_errors_total Total voice backend duplex-check errors (failed closed).",
+            "# TYPE perimeter_voice_duplex_check_errors_total counter",
+            f"perimeter_voice_duplex_check_errors_total {self.voice_duplex_check_errors}",
             "# HELP perimeter_audio_stt_latency_ms_sum Cumulative STT latency in milliseconds.",
             "# TYPE perimeter_audio_stt_latency_ms_sum counter",
             f"perimeter_audio_stt_latency_ms_sum {self.audio_stt_latency_ms_sum:.1f}",
@@ -227,6 +256,43 @@ class AgentMetrics:
             "# TYPE perimeter_errors_total counter",
             f"perimeter_errors_total {self.errors}",
         ]
+        if audio_workers:
+            lines.extend(
+                [
+                    "# HELP perimeter_audio_worker_connected Whether the camera RTSP audio reader is connected.",
+                    "# TYPE perimeter_audio_worker_connected gauge",
+                    "# HELP perimeter_audio_worker_frames_total Total decoded audio chunks enqueued per camera.",
+                    "# TYPE perimeter_audio_worker_frames_total counter",
+                    "# HELP perimeter_audio_worker_dropped_frames_total Total dropped audio chunks per camera.",
+                    "# TYPE perimeter_audio_worker_dropped_frames_total counter",
+                    "# HELP perimeter_audio_worker_stream_errors_total Total RTSP audio stream errors per camera.",
+                    "# TYPE perimeter_audio_worker_stream_errors_total counter",
+                    "# HELP perimeter_audio_worker_segments_total Total VAD speech segments emitted per camera.",
+                    "# TYPE perimeter_audio_worker_segments_total counter",
+                    "# HELP perimeter_audio_worker_anomalies_total Total accepted audio anomalies per camera.",
+                    "# TYPE perimeter_audio_worker_anomalies_total counter",
+                ]
+            )
+            for worker in audio_workers:
+                lbl = _esc_label(worker.camera)
+                lines.append(
+                    f'perimeter_audio_worker_connected{{camera="{lbl}"}} {1 if worker.connected else 0}'
+                )
+                lines.append(
+                    f'perimeter_audio_worker_frames_total{{camera="{lbl}"}} {worker.frames_received}'
+                )
+                lines.append(
+                    f'perimeter_audio_worker_dropped_frames_total{{camera="{lbl}"}} {worker.dropped_frames}'
+                )
+                lines.append(
+                    f'perimeter_audio_worker_stream_errors_total{{camera="{lbl}"}} {worker.stream_errors}'
+                )
+                lines.append(
+                    f'perimeter_audio_worker_segments_total{{camera="{lbl}"}} {worker.segments_emitted}'
+                )
+                lines.append(
+                    f'perimeter_audio_worker_anomalies_total{{camera="{lbl}"}} {worker.anomalies_emitted}'
+                )
         return "\n".join(lines) + "\n"
 
 
@@ -271,7 +337,13 @@ def _resolve_backend_names(settings: Settings, cfg: PerimeterConfig) -> dict[str
     }
 
 
-def _build_voice_backend(settings: Settings, cfg: PerimeterConfig, kind: str) -> VoiceBackend:
+def _build_voice_backend(
+    settings: Settings,
+    cfg: PerimeterConfig,
+    kind: str,
+    *,
+    on_duplex_check_error: Callable[[], None] | None = None,
+) -> VoiceBackend:
     if kind == "none":
         return NullVoiceBackend()
     if kind == "webhook":
@@ -285,6 +357,7 @@ def _build_voice_backend(settings: Settings, cfg: PerimeterConfig, kind: str) ->
         token=settings.event_api_token.get_secret_value(),
         timeout_seconds=cfg.voice_agent.timeout_seconds,
         zones_cache_seconds=cfg.voice_agent.zones_cache_seconds,
+        on_duplex_check_error=on_duplex_check_error,
     )
 
 
@@ -355,7 +428,10 @@ class PerimeterSupervisor:
         self._last_arrival_context: str = ""
 
         self.voice_client: VoiceBackend = _build_voice_backend(
-            settings, cfg, self.backends["voice_backend"]
+            settings,
+            cfg,
+            self.backends["voice_backend"],
+            on_duplex_check_error=self.metrics.record_duplex_check_error,
         )
         self.context_sync = ContextSync(self.voice_client, cfg)
         self.ha_client = HomeAssistantClient(
@@ -412,6 +488,7 @@ class PerimeterSupervisor:
             timeout_seconds=cfg.stt.timeout_seconds,
             min_words=cfg.stt.min_words,
             doorbell_busy_check=self.voice_client.is_duplex_active,
+            doorbell_busy_fresh_check=lambda: self.voice_client.is_duplex_active(use_cache=False),
         )
         self.lpr_vlm_client = LprVlmClient(
             cfg.lpr_vlm,
@@ -963,6 +1040,17 @@ def create_app(
         else:
             mqtt_ok = supervisor.mqtt.connected or not cfg_settings.mqtt_host
         ready = state_ok and mqtt_ok
+        worker_status = {
+            w.camera: {
+                "connected": w.connected,
+                "frames_received": w.frames_received,
+                "dropped_frames": w.dropped_frames,
+                "stream_errors": w.stream_errors,
+                "segments_emitted": w.segments_emitted,
+                "anomalies_emitted": w.anomalies_emitted,
+            }
+            for w in supervisor.audio_workers
+        }
         payload = {
             "ok": ready,
             "state_backend": supervisor.backends["state_backend"],
@@ -971,6 +1059,8 @@ def create_app(
             "ha_hydrated": supervisor.state_backend.hydrated,
             "mqtt_connected": supervisor.mqtt.connected,
             "audio_workers": len(supervisor.audio_workers),
+            "audio_workers_connected": sum(1 for w in supervisor.audio_workers if w.connected),
+            "audio_worker_status": worker_status,
         }
         return JSONResponse(status_code=200 if ready else 503, content=payload)
 
@@ -979,6 +1069,7 @@ def create_app(
         body = supervisor.metrics.render_prometheus(
             state_connected=supervisor.state_backend.connected,
             mqtt_connected=supervisor.mqtt.connected,
+            audio_workers=supervisor.audio_workers,
         )
         return PlainTextResponse(body, media_type="text/plain; version=0.0.4")
 

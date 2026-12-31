@@ -373,6 +373,132 @@ async def test_granite_stt_http_error_and_recheck_inside_semaphore() -> None:
     await recheck_client.aclose()
 
 
+async def test_stt_fresh_duplex_check_stale_retry_and_metrics_observability() -> None:
+    from home_perimeter_agent.audio_sentinel.stt_client import TranscriptionResult
+    from home_perimeter_agent.main import AgentMetrics
+
+    fresh_calls = 0
+    cached_calls = 0
+    post_calls = 0
+
+    async def cached_busy() -> bool:
+        nonlocal cached_calls
+        cached_calls += 1
+        return False
+
+    async def fresh_busy() -> bool:
+        nonlocal fresh_calls
+        fresh_calls += 1
+        return False
+
+    def retry_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        if post_calls == 1:
+            raise httpx.RemoteProtocolError("stale socket")
+        return httpx.Response(200, json={"text": "hello neighbor"})
+
+    stt = GraniteSttClient(
+        "http://127.0.0.1:13320",
+        doorbell_busy_check=cached_busy,
+        doorbell_busy_fresh_check=fresh_busy,
+        transport=httpx.MockTransport(retry_handler),
+    )
+    res = await stt.transcribe_and_gate(b"\x00\x00" * 1600)
+    assert res.accepted is True
+    assert cached_calls == 1
+    assert fresh_calls == 2  # post-lock + pre-retry
+    assert post_calls == 2
+    await stt.aclose()
+
+    # If fresh check flips True right before retry, defer instead of retrying
+    flip_count = 0
+    post_calls2 = 0
+
+    async def fresh_flip() -> bool:
+        nonlocal flip_count
+        flip_count += 1
+        return flip_count >= 2
+
+    def fail_once(_request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls2
+        post_calls2 += 1
+        raise httpx.RemoteProtocolError("stale socket")
+
+    stt2 = GraniteSttClient(
+        "http://127.0.0.1:13320",
+        doorbell_busy_check=cached_busy,
+        doorbell_busy_fresh_check=fresh_flip,
+        transport=httpx.MockTransport(fail_once),
+    )
+    res2 = await stt2.transcribe_and_gate(b"\x00\x00" * 1600)
+    assert res2.accepted is False
+    assert res2.reason == "deferred_doorbell_active"
+    assert post_calls2 == 1
+    await stt2.aclose()
+
+    # AgentMetrics exports deferred, stt_errors, duplex_check_errors, and per-worker metrics
+    m = AgentMetrics()
+    m.record_duplex_check_error()
+    m.record_stt_result(
+        TranscriptionResult(
+            accepted=False,
+            transcript="",
+            raw_text="",
+            words=(),
+            latency_ms=0.0,
+            reason="deferred_doorbell_active",
+        )
+    )
+    m.record_stt_result(
+        TranscriptionResult(
+            accepted=False,
+            transcript="",
+            raw_text="",
+            words=(),
+            latency_ms=12.5,
+            reason="stt_error",
+        )
+    )
+    assert m.audio_stt_deferred == 1
+    assert m.audio_stt_errors == 1
+    assert m.audio_stt_requests == 1
+    assert m.voice_duplex_check_errors == 1
+
+    class ZeroVad:
+        def reset(self) -> None:
+            pass
+
+        def speech_probability(self, _pcm: bytes) -> float:
+            return 0.0
+
+    async def _noop(_ev: AudioAnomalyEvent) -> None:
+        return None
+
+    worker = CameraAudioStreamWorker(
+        camera="garage",
+        cam_cfg=CameraConfig(
+            display_name="Driveway",
+            audio=CameraAudioConfig(enabled=True, always_on=True, rtsp_url="rtsp://198.51.100.10/a"),
+        ),
+        audio_cfg=AudioSentinelConfig(),
+        vad_gate=ZeroVad(),
+        stt_client=GraniteSttClient("http://127.0.0.1:13320"),
+        is_audio_enabled=lambda: True,
+        is_window_active=lambda: True,
+        on_anomaly=_noop,
+    )
+    worker.connected = True
+    worker.frames_received = 42
+    prom = m.render_prometheus(state_connected=True, mqtt_connected=True, audio_workers=[worker])
+    assert "perimeter_audio_stt_deferred_total 1" in prom
+    assert "perimeter_audio_stt_errors_total 1" in prom
+    assert "perimeter_voice_duplex_check_errors_total 1" in prom
+    assert 'perimeter_audio_worker_connected{camera="garage"} 1' in prom
+    assert 'perimeter_audio_worker_frames_total{camera="garage"} 42' in prom
+    await worker._stt.aclose()
+
+
 async def test_stream_worker_bounded_queue_drop_backoff_and_clean_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -573,7 +573,7 @@ def evaluate_person_event(
     if label_lower != "person":
         return PolicyDecision(reason="non_person_ignored", suppressed=True)
 
-    if event.recognized_face:
+    if cfg.is_recognized_resident(event.recognized_face):
         return PolicyDecision(reason="recognized_resident", suppressed=True)
 
     # Night / quiet_hours / armed_away / armed_night unidentified person.

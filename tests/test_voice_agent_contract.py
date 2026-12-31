@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 import httpx
+import pytest
 
 from home_perimeter_agent.voice_agent_client import VoiceAgentClient
 
@@ -170,3 +171,76 @@ async def test_is_duplex_active_fails_closed_on_error_or_timeout() -> None:
     )
     assert await timeout_client.is_duplex_active() is True
     await timeout_client.aclose()
+
+
+async def test_voice_and_ha_clients_keepalive_retry_and_duplex_error_callback() -> None:
+    from home_perimeter_agent.ha_client import HomeAssistantClient
+
+    voice_calls = 0
+    duplex_errors = 0
+
+    def _on_err() -> None:
+        nonlocal duplex_errors
+        duplex_errors += 1
+
+    def _voice_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal voice_calls
+        voice_calls += 1
+        if req.url.path == "/v1/zones" and voice_calls == 1:
+            raise httpx.RemoteProtocolError("stale socket")
+        return httpx.Response(200, json={"default_zone_id": "front_door", "zones": []})
+
+    vc = VoiceAgentClient(
+        "http://127.0.0.1:8189",
+        on_duplex_check_error=_on_err,
+        transport=httpx.MockTransport(_voice_handler),
+    )
+    assert vc._get_client()._transport is not None
+    assert await vc.is_duplex_active(use_cache=False) is False
+    assert voice_calls == 2
+    assert duplex_errors == 0
+    await vc.aclose()
+
+    vc_fail = VoiceAgentClient(
+        "http://127.0.0.1:8189",
+        on_duplex_check_error=_on_err,
+        transport=httpx.MockTransport(lambda _r: httpx.Response(503, text="down")),
+    )
+    assert await vc_fail.is_duplex_active(use_cache=False) is True
+    assert duplex_errors == 1
+    await vc_fail.aclose()
+
+    ha_calls = 0
+
+    def _ha_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal ha_calls
+        ha_calls += 1
+        if ha_calls == 1:
+            raise httpx.RemoteProtocolError("Server disconnected")
+        return httpx.Response(200, json=[])
+
+    ha = HomeAssistantClient("http://127.0.0.1:8123", "tok", transport=httpx.MockTransport(_ha_handler))
+    await ha.call_service("light", "turn_on", {"entity_id": "light.test"})
+    assert ha_calls == 2
+    await ha.aclose()
+
+    ha_500_calls = 0
+
+    def _ha_500(_req: httpx.Request) -> httpx.Response:
+        nonlocal ha_500_calls
+        ha_500_calls += 1
+        return httpx.Response(500, text="boom")
+
+    ha2 = HomeAssistantClient("http://127.0.0.1:8123", "tok", transport=httpx.MockTransport(_ha_500))
+    with pytest.raises(httpx.HTTPStatusError):
+        await ha2.call_service("light", "turn_on", {"entity_id": "light.test"})
+    assert ha_500_calls == 1
+    await ha2.aclose()
+
+    # Check keepalive_expiry=4.5 on fresh default clients (no custom transport)
+    vc_lim = VoiceAgentClient("http://127.0.0.1:8189")
+    assert vc_lim._get_client()._transport._pool._keepalive_expiry == 4.5  # type: ignore[union-attr]
+    await vc_lim.aclose()
+    ha_lim = HomeAssistantClient("http://127.0.0.1:8123", "tok")
+    assert ha_lim._get_client()._transport._pool._keepalive_expiry == 4.5  # type: ignore[union-attr]
+    await ha_lim.aclose()

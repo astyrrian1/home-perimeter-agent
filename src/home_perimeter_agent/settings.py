@@ -210,11 +210,25 @@ class PerimeterConfig(BaseModel):
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     lighting: LightingConfig = Field(default_factory=LightingConfig)
     delivery_labels: list[str] = Field(default_factory=lambda: ["amazon", "ups", "fedex", "usps"])
+    recognized_residents: list[str] = Field(default_factory=list)
     voice_agent: VoiceAgentConfig = Field(default_factory=VoiceAgentConfig)
     stt: SttConfig = Field(default_factory=SttConfig)
     audio_sentinel: AudioSentinelConfig = Field(default_factory=AudioSentinelConfig)
     lpr_vlm: LprVlmConfig = Field(default_factory=LprVlmConfig)
     cameras: dict[str, CameraConfig] = Field(default_factory=dict)
+
+    def is_recognized_resident(self, face_label: str | None) -> bool:
+        """Return True iff face_label matches an explicitly allowlisted resident name."""
+        if not face_label or not self.recognized_residents:
+            return False
+        candidate = face_label.strip().lower()
+        if not candidate:
+            return False
+        return any(
+            candidate == entry.strip().lower()
+            for entry in self.recognized_residents
+            if entry and entry.strip()
+        )
 
     def zone_toggle_key(
         self, zone_id: str
