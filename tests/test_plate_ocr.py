@@ -448,3 +448,124 @@ async def test_active_mode_override_rescue_agree_and_disabled() -> None:
     assert calls == 0
     assert "perimeter/events/lpr/ocr_shadow" not in [t for t, _ in pub_off]
     await sup_off.stop()
+
+
+@pytest.mark.asyncio
+async def test_frigate_min_score_when_rejected_suppresses_noisy_frigate_plates() -> None:
+    sup, published = _make_sup(ocr_enabled=True, shadow_mode=False)
+    sup.cfg.plate_ocr.frigate_min_score_when_rejected = 0.96
+    cam = sup.cfg.cameras["driveway_cam"]
+
+    async def _fake_identify(**_kw: Any) -> VehicleIdentification:
+        return VehicleIdentification(
+            camera="driveway_cam",
+            event_id="ev",
+            plate="",
+            plate_confidence=0.0,
+            plate_source="",
+            color="silver",
+            make="Toyota",
+            model="Camry",
+            body_style="sedan",
+            commercial_brand="",
+            distinguishing_marks="",
+            prose="Silver Toyota Camry passing.",
+            latency_ms=400.0,
+            crop_size=(512, 340),
+            timestamp_iso="2026-12-31T16:40:00+00:00",
+        )
+
+    async def _ocr_low_conf(**_kw: Any) -> PlateOcrResult:
+        return PlateOcrResult(
+            plate="NCZ0230",
+            min_char_confidence=0.81,
+            mean_char_confidence=0.94,
+            raw_plate_width=81,
+            raw_plate_height=68,
+            latency_ms=30.0,
+            accepted=False,
+            reject_reason="low_confidence",
+        )
+
+    sup.lpr_vlm_client.identify_vehicle = _fake_identify  # type: ignore[method-assign]
+    sup.plate_ocr_client.read_plate = _ocr_low_conf  # type: ignore[method-assign]
+
+    # Frigate score 0.93 < 0.96 -> suppress noisy Frigate read, keep visual vehicle ID.
+    await sup._run_vehicle_identification(
+        PersonEvent(
+            "ev-noisy",
+            "driveway_cam",
+            "end",
+            "car",
+            license_plate="NCZ023D",
+            license_plate_score=0.93,
+            license_plate_box=(100.0, 200.0, 210.0, 268.0),
+            license_plate_box_score=0.83,
+        ),
+        cam,
+        direction="unknown",
+        entered_driveway=False,
+    )
+    veh = next(p for t, p in published if t == "perimeter/events/vehicle/identified")
+    assert veh["data"]["plate"] == ""
+    assert veh["data"]["plate_source"] == ""
+    assert veh["data"]["make"] == "Toyota"
+    sh = next(p for t, p in published if t == "perimeter/events/lpr/ocr_shadow")
+    assert sh["data"]["action"] == "suppressed_frigate_low_confidence"
+    assert sh["data"]["applied"] is True
+
+    # Frigate score 0.98 >= 0.96 -> keep Frigate plate.
+    published.clear()
+    await sup._run_vehicle_identification(
+        PersonEvent(
+            "ev-high",
+            "driveway_cam",
+            "end",
+            "car",
+            license_plate="LPK7925",
+            license_plate_score=0.98,
+            license_plate_box=(100.0, 200.0, 210.0, 268.0),
+            license_plate_box_score=0.85,
+        ),
+        cam,
+        direction="unknown",
+        entered_driveway=False,
+    )
+    veh2 = next(p for t, p in published if t == "perimeter/events/vehicle/identified")
+    assert veh2["data"]["plate"] == "LPK7925"
+    assert veh2["data"]["plate_source"] == "frigate"
+
+    # too_small rejection MUST NOT suppress Frigate (OCR never inspected a readable crop).
+    async def _ocr_small(**_kw: Any) -> PlateOcrResult:
+        return PlateOcrResult(
+            plate="",
+            min_char_confidence=0.0,
+            mean_char_confidence=0.0,
+            raw_plate_width=30,
+            raw_plate_height=20,
+            latency_ms=5.0,
+            accepted=False,
+            reject_reason="too_small",
+        )
+
+    sup.plate_ocr_client.read_plate = _ocr_small  # type: ignore[method-assign]
+    published.clear()
+    await sup._run_vehicle_identification(
+        PersonEvent(
+            "ev-small",
+            "driveway_cam",
+            "end",
+            "car",
+            license_plate="SYC9242",
+            license_plate_score=0.93,
+            license_plate_box=(100.0, 200.0, 130.0, 220.0),
+            license_plate_box_score=0.85,
+        ),
+        cam,
+        direction="unknown",
+        entered_driveway=False,
+    )
+    veh3 = next(p for t, p in published if t == "perimeter/events/vehicle/identified")
+    assert veh3["data"]["plate"] == "SYC9242"
+    assert veh3["data"]["plate_source"] == "frigate"
+    await sup.stop()

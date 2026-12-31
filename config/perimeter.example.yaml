@@ -103,6 +103,8 @@ plate_ocr:
   plate_regex: "^[A-Z0-9]{5,8}$"
   allow_override_frigate: true
   allow_rescue_missing: true
+  # Optional stricter Frigate score floor when Stage-2 plate OCR rejects a readable-size crop.
+  # frigate_min_score_when_rejected: 0.96
 
 cameras:
   front_doorbell:
