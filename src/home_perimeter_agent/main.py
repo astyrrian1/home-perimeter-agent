@@ -478,6 +478,7 @@ class PerimeterSupervisor:
         self._lpr_last_run: dict[str, float] = {}
         self._vehicle_id_last_run: dict[str, float] = {}
         self._vehicle_start_centers: dict[str, tuple[float, float]] = {}
+        self._vehicle_max_area: dict[str, float] = {}
         self._seen_retained_topics: set[str] = set()
         self._idle_seed_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1093,6 +1094,22 @@ class PerimeterSupervisor:
             return "left_to_right" if dx > 0 else "right_to_left"
         return "approaching" if dy > 0 else "departing"
 
+    def _record_vehicle_peak_area(self, event: PersonEvent, cam: CameraConfig) -> float | None:
+        cur = self._box_area_ratio(event, cam)
+        prev = self._vehicle_max_area.get(event.event_id)
+        if cur is not None:
+            best = cur if prev is None else max(prev, cur)
+            if event.event_type == "end":
+                self._vehicle_max_area.pop(event.event_id, None)
+            else:
+                if len(self._vehicle_max_area) >= 256 and event.event_id not in self._vehicle_max_area:
+                    self._vehicle_max_area.pop(next(iter(self._vehicle_max_area)))
+                self._vehicle_max_area[event.event_id] = best
+            return best
+        if event.event_type == "end":
+            return self._vehicle_max_area.pop(event.event_id, None)
+        return prev
+
     def _maybe_schedule_vehicle_id(self, event: PersonEvent) -> bool:
         """Schedule unified conclusive vehicle ID extraction; returns True if handled."""
         if not self.cfg.vehicle_identifier.enabled:
@@ -1104,18 +1121,45 @@ class PerimeterSupervisor:
         if cam is None or not cam.vehicle_id_enabled:
             return False
         direction = self._record_vehicle_center(event, cam)
+        peak_area = self._record_vehicle_peak_area(event, cam)
         if event.event_type not in {"update", "end"}:
             return True
         if event.stationary or event.dwell_seconds > self.cfg.vehicle_identifier.max_dwell_seconds:
+            if event.event_type == "end":
+                LOGGER.debug(
+                    "[vehicle-id:%s] skipped event=%s (stationary=%s, dwell=%.1fs)",
+                    event.camera,
+                    event.event_id,
+                    event.stationary,
+                    event.dwell_seconds,
+                )
             return True
         if cam.vehicle_id_require_zones:
             allowed = {z.lower() for z in cam.vehicle_id_require_zones}
             if not any(z.lower() in allowed for z in event.zones):
+                if event.event_type == "end":
+                    LOGGER.debug(
+                        "[vehicle-id:%s] skipped event=%s (zones=%s not in %s)",
+                        event.camera,
+                        event.event_id,
+                        event.zones,
+                        cam.vehicle_id_require_zones,
+                    )
                 return True
-        if self.cfg.vehicle_identifier.min_car_area_ratio > 0.0:
-            area_ratio = self._box_area_ratio(event, cam)
-            if area_ratio is not None and area_ratio < self.cfg.vehicle_identifier.min_car_area_ratio:
-                return True
+        if (
+            self.cfg.vehicle_identifier.min_car_area_ratio > 0.0
+            and peak_area is not None
+            and peak_area < self.cfg.vehicle_identifier.min_car_area_ratio
+        ):
+            if event.event_type == "end":
+                LOGGER.debug(
+                    "[vehicle-id:%s] skipped event=%s (peak_area=%.4f < %.4f)",
+                    event.camera,
+                    event.event_id,
+                    peak_area,
+                    self.cfg.vehicle_identifier.min_car_area_ratio,
+                )
+            return True
         if len(self._lpr_tasks) >= 8:
             self.metrics.record_suppressed("lpr_queue_full")
             return True

@@ -396,3 +396,50 @@ def test_arrival_note_verb_distinguishes_driveway_vs_approach() -> None:
     )
     assert "approached" in note
     assert "entered driveway" not in note
+
+
+@pytest.mark.asyncio
+async def test_peak_area_preserved_across_fast_exiting_car_end_event() -> None:
+    sup, _ = _make_sup(vehicle_id_enabled=True, ledger_enabled=False)
+    scheduled: list[str] = []
+
+    async def _fake_run(
+        event: PersonEvent,
+        cam: Any,
+        *,
+        direction: str,
+        entered_driveway: bool,
+        inflight_key: tuple[str, ...] | None = None,
+    ) -> None:
+        del cam, direction, entered_driveway
+        scheduled.append(event.event_id)
+        if inflight_key is not None:
+            sup._action_dedupe.release(inflight_key, mark_seen=False)
+
+    sup._run_vehicle_identification = _fake_run  # type: ignore[method-assign]
+
+    # Car with large peak box (0.10) on update and tiny exiting sliver (0.001) on end MUST schedule.
+    sup._maybe_schedule_vehicle_id(
+        PersonEvent("fast-1", "street_cam", "new", "car", box=(0.2, 0.2, 0.5, 0.5))
+    )
+    sup._maybe_schedule_vehicle_id(
+        PersonEvent("fast-1", "street_cam", "update", "car", box=(0.3, 0.2, 0.62, 0.52))
+    )
+    sup._maybe_schedule_vehicle_id(
+        PersonEvent("fast-1", "street_cam", "end", "car", box=(0.95, 0.5, 0.98, 0.53))
+    )
+
+    # Car that is tiny (0.0009) on every frame MUST be skipped.
+    sup._maybe_schedule_vehicle_id(
+        PersonEvent("tiny-1", "street_cam", "new", "car", box=(0.1, 0.1, 0.13, 0.13))
+    )
+    sup._maybe_schedule_vehicle_id(
+        PersonEvent("tiny-1", "street_cam", "end", "car", box=(0.1, 0.1, 0.13, 0.13))
+    )
+
+    for task in list(sup._lpr_tasks):
+        await task
+    assert scheduled == ["fast-1"]
+    assert "fast-1" not in sup._vehicle_max_area
+    assert "tiny-1" not in sup._vehicle_max_area
+    await sup.stop()
