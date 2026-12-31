@@ -19,7 +19,11 @@ COPY src ./src
 COPY assets ./assets
 COPY config/perimeter.example.yaml ./config/perimeter.example.yaml
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir ".[lpr-ocr]" \
+    && python -c "from pathlib import Path; from fast_plate_ocr.inference.hub import download_model; d = Path('/app/models/fast-plate-ocr/cct-s-v1-global-model'); download_model('cct-s-v1-global-model', save_directory=d)" \
+    && chmod -R a+rX /app/models
+
+ENV PLATE_OCR_CACHE_DIR=/app/models/fast-plate-ocr
 
 USER 10001:10001
 

@@ -56,6 +56,7 @@ from .triage.lpr_vlm import (
 )
 from .triage.mqtt_consumer import FrigateMqttConsumer
 from .triage.notifier import PerimeterNotifier
+from .triage.plate_ocr import PlateOcrClient
 from .triage.policy import (
     AnnounceAction,
     AudioAnomalyEvent,
@@ -196,6 +197,12 @@ class AgentMetrics:
     lpr_vlm_rescued: int = 0
     lpr_vlm_latency_ms_sum: float = 0.0
     lpr_vlm_latency_ms_last: float = 0.0
+    plate_ocr_requests: int = 0
+    plate_ocr_accepted: int = 0
+    plate_ocr_shadow_diffs: int = 0
+    plate_ocr_skipped_small: int = 0
+    plate_ocr_errors: int = 0
+    plate_ocr_latency_ms_last: float = 0.0
     actions_executed: int = 0
     actions_suppressed: int = 0
     actions_suppressed_by_reason: dict[str, int] = field(default_factory=dict)
@@ -293,6 +300,24 @@ class AgentMetrics:
             "# HELP perimeter_lpr_vlm_latency_ms_last Most recent VLM LPR latency in milliseconds.",
             "# TYPE perimeter_lpr_vlm_latency_ms_last gauge",
             f"perimeter_lpr_vlm_latency_ms_last {self.lpr_vlm_latency_ms_last:.1f}",
+            "# HELP perimeter_plate_ocr_requests_total Total dedicated CPU plate OCR requests.",
+            "# TYPE perimeter_plate_ocr_requests_total counter",
+            f"perimeter_plate_ocr_requests_total {self.plate_ocr_requests}",
+            "# HELP perimeter_plate_ocr_accepted_total Total plate OCR predictions passing confidence/height gates.",
+            "# TYPE perimeter_plate_ocr_accepted_total counter",
+            f"perimeter_plate_ocr_accepted_total {self.plate_ocr_accepted}",
+            "# HELP perimeter_plate_ocr_shadow_diffs_total Total plate OCR overrides/rescues differing from primary plate.",
+            "# TYPE perimeter_plate_ocr_shadow_diffs_total counter",
+            f"perimeter_plate_ocr_shadow_diffs_total {self.plate_ocr_shadow_diffs}",
+            "# HELP perimeter_plate_ocr_skipped_small_total Total plate OCR attempts skipped below min_plate_height_px.",
+            "# TYPE perimeter_plate_ocr_skipped_small_total counter",
+            f"perimeter_plate_ocr_skipped_small_total {self.plate_ocr_skipped_small}",
+            "# HELP perimeter_plate_ocr_errors_total Total plate OCR runtime errors.",
+            "# TYPE perimeter_plate_ocr_errors_total counter",
+            f"perimeter_plate_ocr_errors_total {self.plate_ocr_errors}",
+            "# HELP perimeter_plate_ocr_latency_ms_last Most recent plate OCR latency in milliseconds.",
+            "# TYPE perimeter_plate_ocr_latency_ms_last gauge",
+            f"perimeter_plate_ocr_latency_ms_last {self.plate_ocr_latency_ms_last:.1f}",
             "# HELP perimeter_actions_executed_total Total policy actions executed.",
             "# TYPE perimeter_actions_executed_total counter",
             f"perimeter_actions_executed_total {self.actions_executed}",
@@ -479,6 +504,7 @@ class PerimeterSupervisor:
         self._vehicle_id_last_run: dict[str, float] = {}
         self._vehicle_start_centers: dict[str, tuple[float, float]] = {}
         self._vehicle_max_area: dict[str, float] = {}
+        self._vehicle_plate_box: dict[str, tuple[tuple[float, float, float, float], float | None]] = {}
         self._seen_retained_topics: set[str] = set()
         self._idle_seed_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -560,6 +586,16 @@ class PerimeterSupervisor:
             frigate_proxy_base=cfg.notifications.frigate_proxy_base,
             doorbell_busy_check=self.voice_client.is_duplex_active,
             doorbell_busy_fresh_check=lambda: self.voice_client.is_duplex_active(use_cache=False),
+        )
+        self.plate_ocr_client = PlateOcrClient(
+            cfg.plate_ocr,
+            ha_base_url=settings.ha_url,
+            ha_token=settings.ha_token.get_secret_value(),
+            snapshot_auth_token=settings.snapshot_auth_token.get_secret_value(),
+            frigate_proxy_base=cfg.notifications.frigate_proxy_base,
+            snapshot_source=cfg.lpr_vlm.snapshot_source,
+            snapshot_url_template=cfg.lpr_vlm.snapshot_url_template,
+            timeout_seconds=cfg.lpr_vlm.timeout_seconds,
         )
         self.vehicle_ledger_client = VehicleLedgerClient(cfg.vehicle_ledger)
         self.lpr_publisher = LprMqttPublisher(
@@ -761,6 +797,7 @@ class PerimeterSupervisor:
                 await task
         self._lpr_tasks.clear()
         await self.lpr_vlm_client.aclose()
+        await self.plate_ocr_client.aclose()
         await self.vehicle_ledger_client.aclose()
         await self.stt_client.aclose()
         await self.voice_client.aclose()
@@ -1110,6 +1147,26 @@ class PerimeterSupervisor:
             return self._vehicle_max_area.pop(event.event_id, None)
         return prev
 
+    def _record_vehicle_plate_box(
+        self, event: PersonEvent
+    ) -> tuple[tuple[float, float, float, float], float | None] | None:
+        cur_box = event.license_plate_box
+        cur_score = event.license_plate_box_score
+        prev = self._vehicle_plate_box.get(event.event_id)
+        best = prev
+        if cur_box is not None and (
+            prev is None or (cur_score or 0.0) >= (prev[1] or 0.0)
+        ):
+            best = (cur_box, cur_score)
+        if event.event_type == "end":
+            self._vehicle_plate_box.pop(event.event_id, None)
+            return best
+        if best is not None:
+            if len(self._vehicle_plate_box) >= 256 and event.event_id not in self._vehicle_plate_box:
+                self._vehicle_plate_box.pop(next(iter(self._vehicle_plate_box)))
+            self._vehicle_plate_box[event.event_id] = best
+        return best
+
     def _maybe_schedule_vehicle_id(self, event: PersonEvent) -> bool:
         """Schedule unified conclusive vehicle ID extraction; returns True if handled."""
         if not self.cfg.vehicle_identifier.enabled:
@@ -1122,6 +1179,7 @@ class PerimeterSupervisor:
             return False
         direction = self._record_vehicle_center(event, cam)
         peak_area = self._record_vehicle_peak_area(event, cam)
+        best_plate_entry = self._record_vehicle_plate_box(event)
         if event.event_type not in {"update", "end"}:
             return True
         if event.stationary or event.dwell_seconds > self.cfg.vehicle_identifier.max_dwell_seconds:
@@ -1195,6 +1253,7 @@ class PerimeterSupervisor:
                 direction=direction,
                 entered_driveway=in_driveway,
                 inflight_key=inflight_key,
+                plate_box_entry=best_plate_entry,
             )
         )
         self._lpr_tasks.add(task)
@@ -1209,6 +1268,7 @@ class PerimeterSupervisor:
         direction: str,
         entered_driveway: bool,
         inflight_key: tuple[str, ...] | None = None,
+        plate_box_entry: tuple[tuple[float, float, float, float], float | None] | None = None,
     ) -> None:
         try:
             if self._action_dedupe.is_seen(("vehicle_id_done", event.event_id)):
@@ -1242,7 +1302,7 @@ class PerimeterSupervisor:
                     max_tokens=vcfg.max_tokens,
                     plate_regex=vcfg.plate_regex,
                     min_vlm_confidence=vcfg.min_vlm_confidence,
-                    allow_vlm_plate=(cam.vehicle_id_allow_vlm_plate or entered_driveway),
+                    allow_vlm_plate=cam.vehicle_id_allow_vlm_plate,
                     stop_event=self._stop_event,
                     on_retry=self.metrics.record_lpr_retry,
                     on_complete=self.metrics.record_lpr_complete,
@@ -1276,6 +1336,96 @@ class PerimeterSupervisor:
                 final_plate = vlm_plate
                 final_conf = vlm_conf
                 plate_source = "vlm"
+
+            ocr_cfg = self.cfg.plate_ocr
+            resolved_plate_entry = plate_box_entry
+            if resolved_plate_entry is None and event.license_plate_box is not None:
+                resolved_plate_entry = (event.license_plate_box, event.license_plate_box_score)
+            if (
+                ocr_cfg.enabled
+                and resolved_plate_entry is not None
+                and (
+                    resolved_plate_entry[1] is None
+                    or resolved_plate_entry[1] >= ocr_cfg.min_attr_score
+                )
+            ):
+                p_box = resolved_plate_entry[0]
+                self.metrics.plate_ocr_requests += 1
+                try:
+                    ocr_res = await self.plate_ocr_client.read_plate(
+                        camera=event.camera,
+                        event_id=event.event_id,
+                        plate_box=p_box,
+                        detect_width=cam.detect_width,
+                        detect_height=cam.detect_height,
+                        snapshot_url=cam.lpr_vlm_snapshot_url,
+                    )
+                except Exception:
+                    self.metrics.plate_ocr_errors += 1
+                    LOGGER.warning("[plate-ocr:%s] failed", event.camera, exc_info=True)
+                    ocr_res = None
+
+                if ocr_res is not None:
+                    self.metrics.plate_ocr_latency_ms_last = ocr_res.latency_ms
+                    if ocr_res.reject_reason == "too_small":
+                        self.metrics.plate_ocr_skipped_small += 1
+                    elif ocr_res.reject_reason == "unavailable":
+                        self.metrics.plate_ocr_errors += 1
+                    if ocr_res.accepted:
+                        self.metrics.plate_ocr_accepted += 1
+
+                    applied = False
+                    if not ocr_res.accepted:
+                        ocr_action = f"rejected_{ocr_res.reject_reason or 'unknown'}"
+                    elif frigate_plate and ocr_res.plate == frigate_plate:
+                        ocr_action = "agree"
+                        if not ocr_cfg.shadow_mode:
+                            final_plate = ocr_res.plate
+                            final_conf = max(frigate_score or 0.0, ocr_res.min_char_confidence)
+                            plate_source = "both"
+                            applied = True
+                    elif frigate_plate:
+                        if not ocr_cfg.shadow_mode and ocr_cfg.allow_override_frigate:
+                            ocr_action = "override"
+                            final_plate = ocr_res.plate
+                            final_conf = ocr_res.min_char_confidence
+                            plate_source = "plate_ocr"
+                            applied = True
+                        else:
+                            ocr_action = "would_override"
+                    else:
+                        if not ocr_cfg.shadow_mode and ocr_cfg.allow_rescue_missing:
+                            ocr_action = "rescue"
+                            final_plate = ocr_res.plate
+                            final_conf = ocr_res.min_char_confidence
+                            plate_source = "plate_ocr"
+                            applied = True
+                        else:
+                            ocr_action = "would_rescue"
+
+                    if ocr_action in {"would_override", "would_rescue", "override", "rescue"}:
+                        self.metrics.plate_ocr_shadow_diffs += 1
+
+                    self.activity_publisher.publish_event(
+                        "lpr",
+                        "ocr_shadow",
+                        camera=event.camera,
+                        severity="info",
+                        data={
+                            "event_id": event.event_id,
+                            "frigate_plate": frigate_plate,
+                            "frigate_score": frigate_score,
+                            "ocr_plate": ocr_res.plate,
+                            "ocr_min_conf": ocr_res.min_char_confidence,
+                            "ocr_mean_conf": ocr_res.mean_char_confidence,
+                            "raw_plate_w": ocr_res.raw_plate_width,
+                            "raw_plate_h": ocr_res.raw_plate_height,
+                            "latency_ms": round(ocr_res.latency_ms, 1),
+                            "shadow_mode": ocr_cfg.shadow_mode,
+                            "action": ocr_action,
+                            "applied": applied,
+                        },
+                    )
 
             if ident is None and not final_plate:
                 return

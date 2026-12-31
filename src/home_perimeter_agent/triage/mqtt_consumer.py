@@ -90,6 +90,56 @@ def parse_review_payload(raw_payload: bytes | bytearray | str) -> ReviewEvent | 
     )
 
 
+def _extract_license_plate_box(
+    data: dict[str, Any],
+) -> tuple[tuple[float, float, float, float] | None, float | None]:
+    """Extract highest-score license_plate box from snapshot.attributes or current_attributes."""
+    sources: list[Any] = []
+    snapshot = data.get("snapshot")
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("attributes"), list):
+        sources.append(snapshot["attributes"])
+    if isinstance(data.get("current_attributes"), list):
+        sources.append(data["current_attributes"])
+
+    for attrs in sources:
+        best_box: tuple[float, float, float, float] | None = None
+        best_score = -1.0
+        for item in attrs:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or item.get("name") or "").strip().lower()
+            if label != "license_plate":
+                continue
+            raw_box = item.get("box")
+            if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
+                continue
+            try:
+                vals = tuple(float(v) for v in raw_box)
+            except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(c) for c in vals):
+                continue
+            x1, x2 = (vals[0], vals[2]) if vals[0] <= vals[2] else (vals[2], vals[0])
+            y1, y2 = (vals[1], vals[3]) if vals[1] <= vals[3] else (vals[3], vals[1])
+            if (x2 - x1) <= 0.0 or (y2 - y1) <= 0.0:
+                continue
+            raw_sc = item.get("score")
+            score = 0.0
+            if raw_sc is not None and not isinstance(raw_sc, bool):
+                try:
+                    parsed_sc = float(raw_sc)
+                    if math.isfinite(parsed_sc):
+                        score = parsed_sc
+                except (TypeError, ValueError):
+                    score = 0.0
+            if best_box is None or score > best_score:
+                best_box = (x1, y1, x2, y2)
+                best_score = score
+        if best_box is not None:
+            return best_box, (best_score if best_score >= 0.0 else None)
+    return None, None
+
+
 def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | None:
     """Parse a Frigate `frigate/events` JSON message."""
     try:
@@ -170,6 +220,8 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
         except (TypeError, ValueError):
             box = None
 
+    license_plate_box, license_plate_box_score = _extract_license_plate_box(data)
+
     return PersonEvent(
         event_id=event_id,
         camera=camera,
@@ -180,6 +232,8 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
         recognized_face=recognized_face,
         license_plate=license_plate,
         license_plate_score=license_plate_score,
+        license_plate_box=license_plate_box,
+        license_plate_box_score=license_plate_box_score,
         box=box,
         stationary=data.get("stationary") is True,
     )

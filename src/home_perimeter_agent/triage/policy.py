@@ -236,6 +236,8 @@ class PersonEvent:
     recognized_face: str | None = None
     license_plate: str | None = None
     license_plate_score: float | None = None
+    license_plate_box: tuple[float, float, float, float] | None = None
+    license_plate_box_score: float | None = None
     box: tuple[float, float, float, float] | None = None
     stationary: bool = False
 

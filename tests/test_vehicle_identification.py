@@ -410,8 +410,9 @@ async def test_peak_area_preserved_across_fast_exiting_car_end_event() -> None:
         direction: str,
         entered_driveway: bool,
         inflight_key: tuple[str, ...] | None = None,
+        plate_box_entry: Any = None,
     ) -> None:
-        del cam, direction, entered_driveway
+        del cam, direction, entered_driveway, plate_box_entry
         scheduled.append(event.event_id)
         if inflight_key is not None:
             sup._action_dedupe.release(inflight_key, mark_seen=False)

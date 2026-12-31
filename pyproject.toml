@@ -30,6 +30,9 @@ dependencies = [
 home-perimeter-agent = "home_perimeter_agent.main:cli"
 
 [project.optional-dependencies]
+lpr-ocr = [
+  "fast-plate-ocr[onnx]>=1.0,<2",
+]
 dev = [
   "mypy>=1.11,<2",
   "pytest>=8.0,<10",
@@ -89,6 +92,7 @@ files = ["src/home_perimeter_agent", "tests"]
 [[tool.mypy.overrides]]
 module = [
   "av.*",
+  "fast_plate_ocr.*",
   "onnxruntime.*",
   "paho.*",
 ]

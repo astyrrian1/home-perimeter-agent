@@ -157,6 +157,21 @@ class LprVlmConfig(BaseModel):
     ha_discovery_prefix: str = "homeassistant"
 
 
+class PlateOcrConfig(BaseModel):
+    """Fail-closed configuration for dedicated CPU license-plate OCR Stage-2."""
+
+    enabled: bool = False
+    shadow_mode: bool = True
+    model_name: str = "cct-s-v1-global-model"
+    padding_ratio: float = Field(default=0.05, ge=0.0, le=0.5)
+    min_plate_height_px: int = Field(default=32, ge=8, le=256)
+    min_char_confidence: float = Field(default=0.90, ge=0.0, le=1.0)
+    min_attr_score: float = Field(default=0.50, ge=0.0, le=1.0)
+    plate_regex: str = r"^[A-Z0-9]{5,8}$"
+    allow_override_frigate: bool = True
+    allow_rescue_missing: bool = True
+
+
 class VehicleIdentifierConfig(BaseModel):
     """Fail-closed configuration for unified conclusive vehicle identifier extraction."""
 
@@ -251,6 +266,7 @@ class PerimeterConfig(BaseModel):
     stt: SttConfig = Field(default_factory=SttConfig)
     audio_sentinel: AudioSentinelConfig = Field(default_factory=AudioSentinelConfig)
     lpr_vlm: LprVlmConfig = Field(default_factory=LprVlmConfig)
+    plate_ocr: PlateOcrConfig = Field(default_factory=PlateOcrConfig)
     vehicle_identifier: VehicleIdentifierConfig = Field(default_factory=VehicleIdentifierConfig)
     vehicle_ledger: VehicleLedgerConfig = Field(default_factory=VehicleLedgerConfig)
     activity_mqtt: ActivityMqttConfig = Field(default_factory=ActivityMqttConfig)

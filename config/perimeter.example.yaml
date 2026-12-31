@@ -88,6 +88,19 @@ lpr_vlm:
   min_car_area_ratio: 0.015
   cooldown_seconds: 15.0
 
+# Optional dedicated CPU license-plate OCR Stage-2 (shadow_mode logs diffs only).
+plate_ocr:
+  enabled: false
+  shadow_mode: true
+  model_name: cct-s-v1-global-model
+  padding_ratio: 0.05
+  min_plate_height_px: 32
+  min_char_confidence: 0.90
+  min_attr_score: 0.50
+  plate_regex: "^[A-Z0-9]{5,8}$"
+  allow_override_frigate: true
+  allow_rescue_missing: true
+
 cameras:
   front_doorbell:
     display_name: Front Door
