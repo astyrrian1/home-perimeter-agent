@@ -651,14 +651,21 @@ async def test_stream_worker_batched_offset_buffer_and_stt_metrics() -> None:
         on_stt_result=on_stt,
     )
 
-    # Feed unaligned + multi-frame chunks spanning > max_clip_ms
+    # Feed unaligned + multi-frame chunks spanning > max_clip_ms and verify compaction boundary
     half = b"\x05\x00" * (SILERO_WINDOW_SAMPLES // 2)
     quad = b"\x05\x00" * (SILERO_WINDOW_SAMPLES * 4)
     await worker.process_pcm16_chunk(half)
     assert vad.calls == 0
     assert worker._frame_offset == 0
-    for _ in range(5):
+    assert bytes(worker._frame_buf) == worker._hpf.process_pcm16(b"") or len(worker._frame_buf) == len(half)
+    for _ in range(4):
         await worker.process_pcm16_chunk(quad)
+    # 16 full windows processed; compaction threshold (16 * SILERO_WINDOW_BYTES) cleared prefix
+    assert vad.calls == 16
+    assert worker._frame_offset == 0
+    assert len(worker._frame_buf) == len(half)
+    await worker.process_pcm16_chunk(quad)
+    assert vad.calls == 20
     assert len(stt_results) >= 1
     assert metrics.audio_stt_requests == len(stt_results)
     assert metrics.audio_stt_latency_ms_last >= 0.0

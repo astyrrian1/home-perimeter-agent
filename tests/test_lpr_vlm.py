@@ -807,3 +807,184 @@ async def test_supervisor_lpr_retry_exhausted_and_disabled_no_side_effects() -> 
     await dis_sup.voice_client.aclose()
     await dis_sup.stt_client.aclose()
     await dis_sup.ha_client.aclose()
+
+
+async def test_lpr_vlm_post_lock_fresh_checks_backoff_stop_and_status_errors() -> None:
+    snap_jpg = _make_jpeg(640, 360)
+    cfg = LprVlmConfig(
+        enabled=True,
+        snapshot_source="go2rtc",
+        go2rtc_base_url="http://192.0.2.20:1984",
+        max_retries=2,
+        retry_backoff_seconds=0.05,
+    )
+
+    # 1. Queued task sees busy=False pre-lock, busy=True on fresh post-lock check -> zero HTTP calls
+    http_calls = 0
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"plate": "ABC1234", "confidence": 0.9}'}}]},
+        )
+
+    pre_calls = 0
+    fresh_calls = 0
+
+    async def pre_busy() -> bool:
+        nonlocal pre_calls
+        pre_calls += 1
+        return False
+
+    async def fresh_busy() -> bool:
+        nonlocal fresh_calls
+        fresh_calls += 1
+        return True
+
+    post_lock_client = LprVlmClient(
+        cfg,
+        doorbell_busy_check=pre_busy,
+        doorbell_busy_fresh_check=fresh_busy,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    res_post = await post_lock_client.read_plate(
+        camera="street_ptz",
+        event_id="evt-post-lock",
+        stream="street_ptz",
+        box=None,
+    )
+    assert res_post is None
+    assert pre_calls == 1
+    assert fresh_calls == 1
+    assert http_calls == 0
+    await post_lock_client.aclose()
+
+    # 2. Uncached fresh check runs pre-retry after fast failure and aborts retry when busy
+    fresh_seq = [False, True]
+    fresh_idx = 0
+    vlm_attempts = 0
+    retries = 0
+
+    async def fresh_toggle() -> bool:
+        nonlocal fresh_idx
+        val = fresh_seq[min(fresh_idx, len(fresh_seq) - 1)]
+        fresh_idx += 1
+        return val
+
+    def fast_fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vlm_attempts
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        vlm_attempts += 1
+        raise httpx.ConnectError("fast reset")
+
+    retry_client = LprVlmClient(
+        cfg,
+        doorbell_busy_check=pre_busy,
+        doorbell_busy_fresh_check=fresh_toggle,
+        transport=httpx.MockTransport(fast_fail_handler),
+    )
+    res_retry = await retry_client.read_plate(
+        camera="street_ptz",
+        event_id="evt-fresh-retry",
+        stream="street_ptz",
+        box=None,
+        on_retry=lambda: None,
+    )
+    assert res_retry is None
+    assert fresh_idx == 2
+    assert vlm_attempts == 1
+    await retry_client.aclose()
+
+    # 3. stop_event set DURING backoff wakes wait_for and aborts without calling on_retry
+    stop_event = asyncio.Event()
+    vlm_attempts = 0
+
+    def fail_then_ok(request: httpx.Request) -> httpx.Response:
+        nonlocal vlm_attempts
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        vlm_attempts += 1
+        raise httpx.ConnectError("transient")
+
+    backoff_cfg = cfg.model_copy(update={"retry_backoff_seconds": 0.5})
+    stop_client = LprVlmClient(backoff_cfg, transport=httpx.MockTransport(fail_then_ok))
+
+    async def _trigger_stop() -> None:
+        await asyncio.sleep(0.03)
+        stop_event.set()
+
+    stopper = asyncio.create_task(_trigger_stop())
+    res_stop = await stop_client.read_plate(
+        camera="street_ptz",
+        event_id="evt-backoff-stop",
+        stream="street_ptz",
+        box=None,
+        stop_event=stop_event,
+        on_retry=lambda: (_ for _ in ()).throw(AssertionError("on_retry must not fire")),
+    )
+    await stopper
+    assert res_stop is None
+    assert vlm_attempts == 1
+    await stop_client.aclose()
+
+    # 4. HTTPStatusError (4xx/5xx) is NOT retried; RemoteProtocolError IS retried
+    status_calls = 0
+
+    def bad_status_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal status_calls
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        status_calls += 1
+        return httpx.Response(400, json={"error": "bad"})
+
+    status_client = LprVlmClient(cfg, transport=httpx.MockTransport(bad_status_handler))
+    with pytest.raises(httpx.HTTPStatusError):
+        await status_client.read_plate(
+            camera="street_ptz",
+            event_id="evt-400",
+            stream="street_ptz",
+            box=None,
+            on_retry=lambda: (_ for _ in ()).throw(AssertionError("400 must not retry")),
+        )
+    assert status_calls == 1
+    await status_client.aclose()
+
+    proto_calls = 0
+
+    def proto_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal proto_calls
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        proto_calls += 1
+        if proto_calls == 1:
+            raise httpx.RemoteProtocolError("server closed keep-alive socket")
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"plate": "XYZ789", "confidence": 0.92}'}}]},
+        )
+
+    def _bump() -> None:
+        nonlocal retries
+        retries += 1
+
+    proto_client = LprVlmClient(
+        cfg.model_copy(update={"retry_backoff_seconds": 0.01}),
+        transport=httpx.MockTransport(proto_handler),
+    )
+    res_proto = await proto_client.read_plate(
+        camera="street_ptz",
+        event_id="evt-proto",
+        stream="street_ptz",
+        box=None,
+        on_retry=_bump,
+    )
+    assert res_proto is not None
+    assert res_proto.plate == "XYZ789"
+    assert proto_calls == 2
+    assert retries == 1
+    await proto_client.aclose()

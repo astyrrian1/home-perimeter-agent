@@ -216,10 +216,10 @@ class VoiceAgentClient:
         self._zones_cache = (now, parsed)
         return parsed
 
-    async def is_duplex_active(self) -> bool:
+    async def is_duplex_active(self, *, use_cache: bool = True) -> bool:
         """Return True if any zone currently holds a duplex voice session (fails closed)."""
         try:
-            zones = await self.get_zones(use_cache=True)
+            zones = await self.get_zones(use_cache=use_cache)
             return bool(zones.active_session_id)
         except Exception as exc:
             LOGGER.warning(

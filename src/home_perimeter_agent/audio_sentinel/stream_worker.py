@@ -128,6 +128,11 @@ class CameraAudioStreamWorker:
             if segment is not None:
                 self._frame_offset = offset
                 await self._handle_segment(segment)
+                offset = self._frame_offset
+                buf_len = len(buf)
+                if not self.active_window_open():
+                    self.reset_pipeline()
+                    return
 
         if offset >= buf_len:
             buf.clear()

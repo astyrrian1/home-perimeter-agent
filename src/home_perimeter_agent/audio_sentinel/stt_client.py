@@ -128,7 +128,7 @@ class GraniteSttClient:
                 limits=httpx.Limits(
                     max_connections=2,
                     max_keepalive_connections=2,
-                    keepalive_expiry=60.0,
+                    keepalive_expiry=4.5,
                 ),
                 transport=self._transport,
             )

@@ -32,6 +32,7 @@ _RETRYABLE_VLM_ERRORS = (
     httpx.PoolTimeout,
     httpx.ConnectError,
     httpx.ReadError,
+    httpx.RemoteProtocolError,
 )
 
 
@@ -196,6 +197,7 @@ class LprVlmClient:
         snapshot_auth_token: str = "",
         frigate_proxy_base: str = "/api/frigate/notifications",
         doorbell_busy_check: DoorbellBusyFn | None = None,
+        doorbell_busy_fresh_check: DoorbellBusyFn | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._cfg = cfg
@@ -204,16 +206,39 @@ class LprVlmClient:
         self._snapshot_auth_token = snapshot_auth_token.strip()
         self._frigate_proxy_base = frigate_proxy_base.rstrip("/")
         self._doorbell_busy = doorbell_busy_check
+        self._doorbell_busy_fresh = (
+            doorbell_busy_fresh_check
+            if doorbell_busy_fresh_check is not None
+            else doorbell_busy_check
+        )
         self._semaphore = asyncio.Semaphore(1)
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_seconds),
             limits=httpx.Limits(
                 max_connections=4,
                 max_keepalive_connections=2,
-                keepalive_expiry=60.0,
+                keepalive_expiry=4.5,
             ),
             transport=transport,
         )
+
+    async def _check_doorbell_busy(self, camera: str, *, fresh: bool, phase: str) -> bool:
+        checker = self._doorbell_busy_fresh if fresh else self._doorbell_busy
+        if checker is None:
+            return False
+        try:
+            if await checker():
+                LOGGER.debug("[lpr-vlm:%s] skipped (%s: doorbell duplex active)", camera, phase)
+                return True
+        except Exception:
+            LOGGER.debug(
+                "[lpr-vlm:%s] doorbell check failed (%s); skipping",
+                camera,
+                phase,
+                exc_info=True,
+            )
+            return True
+        return False
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -380,16 +405,15 @@ class LprVlmClient:
         has_go2rtc = bool(self._cfg.go2rtc_base_url and stream)
         if not (has_direct or has_ha_proxy or has_go2rtc):
             return None
-        if self._doorbell_busy is not None:
-            try:
-                if await self._doorbell_busy():
-                    LOGGER.debug("[lpr-vlm:%s] skipped (doorbell duplex active)", camera)
-                    return None
-            except Exception:
-                LOGGER.debug("[lpr-vlm:%s] doorbell check failed; skipping", camera, exc_info=True)
-                return None
+        if await self._check_doorbell_busy(camera, fresh=False, phase="pre-lock"):
+            return None
 
         async with self._semaphore:
+            if stop_event is not None and stop_event.is_set():
+                LOGGER.debug("[lpr-vlm:%s] aborted (service stopping)", camera)
+                return None
+            if await self._check_doorbell_busy(camera, fresh=True, phase="post-lock"):
+                return None
             t0 = time.perf_counter()
             fetched = await self._fetch_cropped_image(
                 camera=camera,
@@ -436,6 +460,8 @@ class LprVlmClient:
                 if stop_event is not None and stop_event.is_set():
                     LOGGER.debug("[lpr-vlm:%s] aborted (service stopping)", camera)
                     return None
+                if attempt > 0 and on_retry is not None:
+                    on_retry()
                 try:
                     vlm_resp = await self._client.post(vlm_url, json=payload)
                     vlm_resp.raise_for_status()
@@ -460,23 +486,8 @@ class LprVlmClient:
                                 return None
                         else:
                             await asyncio.sleep(backoff)
-                    if self._doorbell_busy is not None:
-                        try:
-                            if await self._doorbell_busy():
-                                LOGGER.debug(
-                                    "[lpr-vlm:%s] retry skipped (doorbell duplex active)",
-                                    camera,
-                                )
-                                return None
-                        except Exception:
-                            LOGGER.debug(
-                                "[lpr-vlm:%s] doorbell check failed before retry; skipping",
-                                camera,
-                                exc_info=True,
-                            )
-                            return None
-                    if on_retry is not None:
-                        on_retry()
+                    if await self._check_doorbell_busy(camera, fresh=True, phase="pre-retry"):
+                        return None
                     LOGGER.info(
                         "[lpr-vlm:%s] retrying after transient %s (attempt %d/%d)",
                         camera,

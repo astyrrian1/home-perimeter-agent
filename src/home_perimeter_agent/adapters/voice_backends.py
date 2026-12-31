@@ -74,7 +74,8 @@ class NullVoiceBackend:
         del use_cache
         return ZoneListResponse()
 
-    async def is_duplex_active(self) -> bool:
+    async def is_duplex_active(self, *, use_cache: bool = True) -> bool:
+        del use_cache
         return False
 
     async def aclose(self) -> None:
@@ -212,7 +213,8 @@ class WebhookVoiceBackend:
         del use_cache
         return ZoneListResponse()
 
-    async def is_duplex_active(self) -> bool:
+    async def is_duplex_active(self, *, use_cache: bool = True) -> bool:
+        del use_cache
         return False
 
     async def aclose(self) -> None:

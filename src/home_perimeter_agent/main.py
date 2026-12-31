@@ -420,6 +420,7 @@ class PerimeterSupervisor:
             snapshot_auth_token=settings.snapshot_auth_token.get_secret_value(),
             frigate_proxy_base=cfg.notifications.frigate_proxy_base,
             doorbell_busy_check=self.voice_client.is_duplex_active,
+            doorbell_busy_fresh_check=lambda: self.voice_client.is_duplex_active(use_cache=False),
         )
         self.lpr_publisher = LprMqttPublisher(
             self.mqtt.publish,
