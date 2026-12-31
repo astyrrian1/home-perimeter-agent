@@ -157,6 +157,28 @@ class LprVlmConfig(BaseModel):
     ha_discovery_prefix: str = "homeassistant"
 
 
+class VehicleIdentifierConfig(BaseModel):
+    """Fail-closed configuration for unified conclusive vehicle identifier extraction."""
+
+    enabled: bool = False
+    crop_max_width: int = Field(default=512, ge=128, le=1280)
+    crop_max_height: int = Field(default=384, ge=64, le=768)
+    max_tokens: int = Field(default=180, ge=64, le=512)
+    cooldown_seconds: float = Field(default=5.0, ge=0.0)
+    max_dwell_seconds: float = Field(default=45.0, gt=0.0)
+    min_car_area_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
+    min_vlm_confidence: float = Field(default=0.70, ge=0.0, le=1.0)
+    plate_regex: str = r"^[A-Z0-9]{5,8}$"
+
+
+class VehicleLedgerConfig(BaseModel):
+    """Fail-open HTTP client configuration for optional vehicle memory ledger."""
+
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:8194"
+    timeout_seconds: float = Field(default=0.5, gt=0.0, le=5.0)
+
+
 class CameraAudioConfig(BaseModel):
     enabled: bool = False
     always_on: bool = False
@@ -197,6 +219,10 @@ class CameraConfig(BaseModel):
     lpr_vlm_stream: str | None = None
     lpr_vlm_snapshot_url: str | None = None
     lpr_vlm_require_private_zones: bool = False
+    vehicle_id_enabled: bool = False
+    vehicle_id_require_zones: list[str] = Field(default_factory=list)
+    vehicle_id_driveway_zones: list[str] = Field(default_factory=list)
+    vehicle_id_scene_context: str = ""
     detect_width: int = Field(default=0, ge=0)
     detect_height: int = Field(default=0, ge=0)
     audio: CameraAudioConfig = Field(default_factory=CameraAudioConfig)
@@ -224,6 +250,8 @@ class PerimeterConfig(BaseModel):
     stt: SttConfig = Field(default_factory=SttConfig)
     audio_sentinel: AudioSentinelConfig = Field(default_factory=AudioSentinelConfig)
     lpr_vlm: LprVlmConfig = Field(default_factory=LprVlmConfig)
+    vehicle_identifier: VehicleIdentifierConfig = Field(default_factory=VehicleIdentifierConfig)
+    vehicle_ledger: VehicleLedgerConfig = Field(default_factory=VehicleLedgerConfig)
     activity_mqtt: ActivityMqttConfig = Field(default_factory=ActivityMqttConfig)
     cameras: dict[str, CameraConfig] = Field(default_factory=dict)
 

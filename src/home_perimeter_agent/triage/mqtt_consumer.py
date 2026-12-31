@@ -181,6 +181,7 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
         license_plate=license_plate,
         license_plate_score=license_plate_score,
         box=box,
+        stationary=data.get("stationary") is True,
     )
 
 

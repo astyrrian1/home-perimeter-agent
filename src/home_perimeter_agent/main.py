@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import math
+import re
 import sys
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -46,7 +47,13 @@ from .settings import (
     load_templates_config,
 )
 from .triage.context_sync import ContextSync
-from .triage.lpr_vlm import LprInspection, LprMqttPublisher, LprVlmClient
+from .triage.lpr_vlm import (
+    _NON_PLATE_TOKENS,
+    LprInspection,
+    LprMqttPublisher,
+    LprVlmClient,
+    LprVlmResult,
+)
 from .triage.mqtt_consumer import FrigateMqttConsumer
 from .triage.notifier import PerimeterNotifier
 from .triage.policy import (
@@ -66,6 +73,7 @@ from .triage.policy import (
     evaluate_person_event,
     evaluate_review,
 )
+from .triage.vehicle_ledger_client import VehicleLedgerClient, format_vehicle_arrival_note
 from .voice_agent_client import VoiceAgentClient
 
 LOGGER = logging.getLogger(__name__)
@@ -468,6 +476,8 @@ class PerimeterSupervisor:
         self._tasks: list[asyncio.Task[Any]] = []
         self._lpr_tasks: set[asyncio.Task[Any]] = set()
         self._lpr_last_run: dict[str, float] = {}
+        self._vehicle_id_last_run: dict[str, float] = {}
+        self._vehicle_start_centers: dict[str, tuple[float, float]] = {}
         self._seen_retained_topics: set[str] = set()
         self._idle_seed_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -550,6 +560,7 @@ class PerimeterSupervisor:
             doorbell_busy_check=self.voice_client.is_duplex_active,
             doorbell_busy_fresh_check=lambda: self.voice_client.is_duplex_active(use_cache=False),
         )
+        self.vehicle_ledger_client = VehicleLedgerClient(cfg.vehicle_ledger)
         self.lpr_publisher = LprMqttPublisher(
             self.mqtt.publish,
             mqtt_prefix=cfg.lpr_vlm.mqtt_prefix,
@@ -749,6 +760,7 @@ class PerimeterSupervisor:
                 await task
         self._lpr_tasks.clear()
         await self.lpr_vlm_client.aclose()
+        await self.vehicle_ledger_client.aclose()
         await self.stt_client.aclose()
         await self.voice_client.aclose()
         await self.action_sink.aclose()
@@ -1056,9 +1068,282 @@ class PerimeterSupervisor:
                 self.metrics.errors += 1
                 LOGGER.warning("Failed pushing VLM-rescued plate context", exc_info=True)
 
+    def _record_vehicle_center(self, event: PersonEvent, cam: CameraConfig) -> str:
+        if event.box is None:
+            return "unknown"
+        x1, y1, x2, y2 = event.box
+        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+        if not all(0.0 <= c <= 1.0 for c in (x1, y1, x2, y2)):
+            if cam.detect_width <= 0 or cam.detect_height <= 0:
+                return "unknown"
+            cx /= float(cam.detect_width)
+            cy /= float(cam.detect_height)
+        start = self._vehicle_start_centers.get(event.event_id)
+        if start is None:
+            if len(self._vehicle_start_centers) >= 256:
+                self._vehicle_start_centers.pop(next(iter(self._vehicle_start_centers)))
+            self._vehicle_start_centers[event.event_id] = (cx, cy)
+            return "unknown"
+        if event.event_type == "end":
+            self._vehicle_start_centers.pop(event.event_id, None)
+        dx, dy = cx - start[0], cy - start[1]
+        if abs(dx) < 0.02 and abs(dy) < 0.02:
+            return "unknown"
+        if abs(dx) >= abs(dy):
+            return "left_to_right" if dx > 0 else "right_to_left"
+        return "approaching" if dy > 0 else "departing"
+
+    def _maybe_schedule_vehicle_id(self, event: PersonEvent) -> bool:
+        """Schedule unified conclusive vehicle ID extraction; returns True if handled."""
+        if not self.cfg.vehicle_identifier.enabled:
+            return False
+        label_lower = event.label.strip().lower()
+        if label_lower not in {"car", "motorcycle", "truck", "bus"}:
+            return False
+        cam = self.cfg.cameras.get(event.camera)
+        if cam is None or not cam.vehicle_id_enabled:
+            return False
+        direction = self._record_vehicle_center(event, cam)
+        if event.event_type not in {"update", "end"}:
+            return True
+        if event.stationary or event.dwell_seconds > self.cfg.vehicle_identifier.max_dwell_seconds:
+            return True
+        if cam.vehicle_id_require_zones:
+            allowed = {z.lower() for z in cam.vehicle_id_require_zones}
+            if not any(z.lower() in allowed for z in event.zones):
+                return True
+        if self.cfg.vehicle_identifier.min_car_area_ratio > 0.0:
+            area_ratio = self._box_area_ratio(event, cam)
+            if area_ratio is not None and area_ratio < self.cfg.vehicle_identifier.min_car_area_ratio:
+                return True
+        if len(self._lpr_tasks) >= 8:
+            self.metrics.record_suppressed("lpr_queue_full")
+            return True
+        if self._action_dedupe.is_seen(("vehicle_id_done", event.event_id)):
+            return True
+        dw_zones = {z.lower() for z in cam.vehicle_id_driveway_zones}
+        in_driveway = bool(dw_zones and any(z.lower() in dw_zones for z in event.zones))
+        # Run on end, or early on update for driveway arrival cameras.
+        if event.event_type == "update" and not (cam.arrival_context_source and in_driveway):
+            return True
+        stage_key = (
+            ("vehicle_id_end", event.event_id)
+            if event.event_type == "end"
+            else ("vehicle_id_update", event.event_id)
+        )
+        if self._action_dedupe.is_seen(stage_key):
+            return True
+        inflight_key = ("vehicle_id_inflight", event.event_id)
+        if not self._action_dedupe.try_reserve(inflight_key):
+            return True
+        now = time.monotonic()
+        if event.event_type != "end":
+            last_ts = self._vehicle_id_last_run.get(event.camera, 0.0)
+            if last_ts > 0.0 and (now - last_ts) < self.cfg.vehicle_identifier.cooldown_seconds:
+                self._action_dedupe.release(inflight_key, mark_seen=False)
+                return True
+            self._vehicle_id_last_run[event.camera] = now
+        self._action_dedupe.mark(stage_key)
+        task = asyncio.create_task(
+            self._run_vehicle_identification(
+                event,
+                cam,
+                direction=direction,
+                entered_driveway=in_driveway,
+                inflight_key=inflight_key,
+            )
+        )
+        self._lpr_tasks.add(task)
+        task.add_done_callback(self._lpr_tasks.discard)
+        return True
+
+    async def _run_vehicle_identification(
+        self,
+        event: PersonEvent,
+        cam: CameraConfig,
+        *,
+        direction: str,
+        entered_driveway: bool,
+        inflight_key: tuple[str, ...] | None = None,
+    ) -> None:
+        try:
+            if self._action_dedupe.is_seen(("vehicle_id_done", event.event_id)):
+                return
+            vcfg = self.cfg.vehicle_identifier
+            raw_fp = re.sub(r"[^A-Z0-9]", "", (event.license_plate or "").upper())
+            frigate_plate = (
+                raw_fp
+                if (
+                    raw_fp
+                    and raw_fp not in _NON_PLATE_TOKENS
+                    and re.fullmatch(vcfg.plate_regex, raw_fp)
+                )
+                else ""
+            )
+            frigate_score = event.license_plate_score
+            try:
+                ident = await self.lpr_vlm_client.identify_vehicle(
+                    camera=event.camera,
+                    event_id=event.event_id,
+                    stream=cam.lpr_vlm_stream or event.camera,
+                    box=event.box,
+                    label=event.label,
+                    snapshot_url=cam.lpr_vlm_snapshot_url,
+                    detect_width=cam.detect_width,
+                    detect_height=cam.detect_height,
+                    scene_context=cam.vehicle_id_scene_context,
+                    direction=direction,
+                    crop_max_width=vcfg.crop_max_width,
+                    crop_max_height=vcfg.crop_max_height,
+                    max_tokens=vcfg.max_tokens,
+                    plate_regex=vcfg.plate_regex,
+                    min_vlm_confidence=vcfg.min_vlm_confidence,
+                    stop_event=self._stop_event,
+                    on_retry=self.metrics.record_lpr_retry,
+                )
+            except Exception:
+                self.metrics.errors += 1
+                LOGGER.warning("[vehicle-id:%s] request failed", event.camera, exc_info=True)
+                ident = None
+
+            if self._action_dedupe.is_seen(("vehicle_id_done", event.event_id)):
+                return
+
+            vlm_plate = ident.plate if ident is not None else ""
+            vlm_conf = ident.plate_confidence if ident is not None else 0.0
+            final_plate = ""
+            final_conf: float | None = None
+            plate_source = ""
+            frigate_ok = bool(
+                frigate_plate
+                and (frigate_score is None or frigate_score >= self.cfg.lpr_vlm.min_frigate_score)
+            )
+            if frigate_ok and vlm_plate and frigate_plate == vlm_plate:
+                final_plate = frigate_plate
+                final_conf = max(frigate_score or 0.0, vlm_conf)
+                plate_source = "both"
+            elif frigate_ok:
+                final_plate = frigate_plate
+                final_conf = frigate_score
+                plate_source = "frigate"
+            elif vlm_plate:
+                final_plate = vlm_plate
+                final_conf = vlm_conf
+                plate_source = "vlm"
+
+            if ident is None and not final_plate:
+                return
+            # Only lock vehicle_id_done permanently on end OR once a confirmed plate is obtained.
+            if event.event_type == "end" or final_plate:
+                self._action_dedupe.mark(("vehicle_id_done", event.event_id))
+
+            if plate_source == "vlm" and ident is not None:
+                self.metrics.lpr_vlm_rescued += 1
+                lpr_res = LprVlmResult(
+                    camera=event.camera,
+                    event_id=event.event_id,
+                    plate=final_plate,
+                    confidence=vlm_conf,
+                    latency_ms=ident.latency_ms,
+                    crop_size=ident.crop_size,
+                    timestamp_iso=ident.timestamp_iso,
+                    source=ident.source,
+                )
+                self._seen_retained_topics.add(self.lpr_publisher.state_topic(event.camera))
+                self.lpr_publisher.publish_plate(lpr_res)
+                self.activity_publisher.publish_event(
+                    "lpr",
+                    "rescued",
+                    camera=event.camera,
+                    severity="info",
+                    data={
+                        "event_id": event.event_id,
+                        "plate": final_plate,
+                        "confidence": vlm_conf,
+                        "latency_ms": ident.latency_ms,
+                        "crop_size": list(ident.crop_size),
+                        "source": ident.source,
+                    },
+                )
+
+            color = ident.color if ident is not None else ""
+            make = ident.make if ident is not None else ""
+            model = ident.model if ident is not None else ""
+            body_style = ident.body_style if ident is not None else ""
+            commercial_brand = ident.commercial_brand if ident is not None else ""
+            distinguishing_marks = ident.distinguishing_marks if ident is not None else ""
+            prose = ident.prose if ident is not None else ""
+            ts_iso = ident.timestamp_iso if ident is not None else ""
+
+            memory = await self.vehicle_ledger_client.lookup(
+                plate=final_plate,
+                color=color,
+                make=make,
+                model=model,
+                body_style=body_style,
+                commercial_brand=commercial_brand,
+            )
+            payload: dict[str, Any] = {
+                "event_id": event.event_id,
+                "zones": list(event.zones),
+                "entered_driveway": entered_driveway,
+                "direction": direction,
+                "plate": final_plate,
+                "plate_confidence": final_conf,
+                "plate_source": plate_source,
+                "color": color,
+                "make": make,
+                "model": model,
+                "body_style": body_style,
+                "commercial_brand": commercial_brand,
+                "distinguishing_marks": distinguishing_marks,
+                "prose": prose,
+                "timestamp": ts_iso,
+            }
+            if memory is not None:
+                payload["memory"] = memory.to_payload_dict()
+            self.activity_publisher.publish_event(
+                "vehicle",
+                "identified",
+                camera=event.camera,
+                severity="info",
+                data=payload,
+            )
+
+            if (
+                (cam.arrival_context_source or entered_driveway)
+                and self.state_backend.hydrated
+                and self.snapshot().toggles.can_garage_voice()
+            ):
+                note = format_vehicle_arrival_note(
+                    display_name=cam.display_name,
+                    label=event.label,
+                    plate=final_plate,
+                    color=color,
+                    make=make,
+                    model=model,
+                    body_style=body_style,
+                    commercial_brand=commercial_brand,
+                    memory=memory,
+                    entered_driveway=entered_driveway,
+                )
+                self._last_arrival_context = note
+                try:
+                    await self.context_sync.push_driveway_arrival(
+                        note,
+                        ttl_seconds=self.cfg.voice_agent.context_arrival_ttl_seconds,
+                    )
+                except Exception:
+                    self.metrics.errors += 1
+                    LOGGER.warning("Failed pushing vehicle arrival context", exc_info=True)
+        finally:
+            if inflight_key is not None:
+                self._action_dedupe.release(inflight_key, mark_seen=False)
+
     async def _on_person_event(self, event: PersonEvent) -> None:
         self.metrics.events_received += 1
-        self._maybe_schedule_lpr_vlm(event)
+        if not self._maybe_schedule_vehicle_id(event):
+            self._maybe_schedule_lpr_vlm(event)
         cam = self.cfg.cameras.get(event.camera)
         if cam is None:
             self.metrics.record_suppressed("unknown_camera")

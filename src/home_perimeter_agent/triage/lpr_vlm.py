@@ -61,6 +61,26 @@ class LprVlmResult:
     source: str = "vlm_4k"
 
 
+@dataclass(frozen=True)
+class VehicleIdentification:
+    camera: str
+    event_id: str
+    plate: str
+    plate_confidence: float
+    plate_source: str
+    color: str
+    make: str
+    model: str
+    body_style: str
+    commercial_brand: str
+    distinguishing_marks: str
+    prose: str
+    latency_ms: float
+    crop_size: tuple[int, int]
+    timestamp_iso: str
+    source: str = "vlm_vehicle_id"
+
+
 def _even_at_least(value: int, minimum: int = 16) -> int:
     rounded = max(minimum, int(value))
     return rounded if rounded % 2 == 0 else rounded - 1
@@ -166,17 +186,11 @@ def crop_frame_for_lpr(
 
 
 _NON_PLATE_TOKENS = frozenset(
-    {"NULL", "NONE", "UNKNOWN", "NA", "UNREADABLE", "EMPTY", "FALSE", "TRUE"}
+    {"NULL", "NONE", "UNKNOWN", "NA", "UNREADABLE", "EMPTY", "FALSE", "TRUE", "IDLE"}
 )
 
 
-def parse_vlm_plate_response(
-    content: str,
-    *,
-    plate_regex: str,
-    min_confidence: float,
-) -> tuple[str, float] | None:
-    """Parse strict JSON plate response and enforce regex + confidence thresholds."""
+def _extract_json_object(content: str) -> dict[str, Any] | None:
     cleaned = re.sub(r"<think>.*?</think>", " ", content or "", flags=re.DOTALL | re.IGNORECASE)
     cleaned = re.sub(r"<think>.*$", " ", cleaned, flags=re.DOTALL | re.IGNORECASE)
     cleaned = cleaned.strip()
@@ -187,16 +201,31 @@ def parse_vlm_plate_response(
     try:
         parsed = json.loads(cleaned)
     except (json.JSONDecodeError, TypeError):
-        match = re.search(r"\{.*?\}", cleaned, flags=re.DOTALL)
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
         if match is None:
             return None
         try:
             parsed = json.loads(match.group(0))
         except (json.JSONDecodeError, TypeError):
             return None
-    if not isinstance(parsed, dict):
-        return None
+    return parsed if isinstance(parsed, dict) else None
 
+
+def _clean_text_field(raw: Any, *, max_len: int = 80) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = " ".join(raw.strip().split())
+    if cleaned.upper() in _NON_PLATE_TOKENS:
+        return ""
+    return cleaned[:max_len]
+
+
+def _parse_plate_fields(
+    parsed: dict[str, Any],
+    *,
+    plate_regex: str,
+    min_confidence: float,
+) -> tuple[str, float] | None:
     raw_plate = parsed.get("plate")
     if not isinstance(raw_plate, str):
         return None
@@ -204,16 +233,54 @@ def parse_vlm_plate_response(
     if not normalized or normalized in _NON_PLATE_TOKENS or not re.fullmatch(plate_regex, normalized):
         return None
 
-    raw_conf = parsed.get("confidence", 0.0)
+    raw_conf = parsed.get("plate_confidence", parsed.get("confidence", 0.0))
     if isinstance(raw_conf, bool):
         return None
     try:
         confidence = float(raw_conf)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(confidence) or confidence < min_confidence:
+    if not math.isfinite(confidence) or confidence < min_confidence or confidence > 1.0:
         return None
     return normalized, confidence
+
+
+def parse_vlm_plate_response(
+    content: str,
+    *,
+    plate_regex: str,
+    min_confidence: float,
+) -> tuple[str, float] | None:
+    """Parse strict JSON plate response and enforce regex + confidence thresholds."""
+    parsed = _extract_json_object(content)
+    if parsed is None:
+        return None
+    return _parse_plate_fields(parsed, plate_regex=plate_regex, min_confidence=min_confidence)
+
+
+def parse_vehicle_identification_response(
+    content: str,
+    *,
+    plate_regex: str,
+    min_confidence: float,
+) -> dict[str, Any] | None:
+    """Parse structured vehicle attributes + concise prose from VLM JSON output."""
+    parsed = _extract_json_object(content)
+    if parsed is None:
+        return None
+    plate_info = _parse_plate_fields(parsed, plate_regex=plate_regex, min_confidence=min_confidence)
+    plate, plate_conf = plate_info if plate_info is not None else ("", 0.0)
+    return {
+        "plate": plate,
+        "plate_confidence": plate_conf,
+        "color": _clean_text_field(parsed.get("color"), max_len=40),
+        "make": _clean_text_field(parsed.get("make"), max_len=40),
+        "model": _clean_text_field(parsed.get("model"), max_len=40),
+        "body_style": _clean_text_field(parsed.get("body_style"), max_len=40).lower(),
+        "commercial_brand": _clean_text_field(parsed.get("commercial_brand"), max_len=40),
+        "distinguishing_marks": _clean_text_field(parsed.get("distinguishing_marks"), max_len=120),
+        "prose": _clean_text_field(parsed.get("prose"), max_len=240),
+    }
 
 
 class LprVlmClient:
@@ -315,7 +382,12 @@ class LprVlmClient:
         detect_width: int,
         detect_height: int,
         label: str = "car",
+        override_max_width: int | None = None,
+        override_max_height: int | None = None,
+        override_band_ratio: float | None = None,
     ) -> tuple[bytes, tuple[int, int], str] | None:
+        max_w = override_max_width if override_max_width is not None else self._cfg.crop_max_width
+        max_h = override_max_height if override_max_height is not None else self._cfg.crop_max_height
         if self._cfg.snapshot_source == "direct_url":
             direct_url = self._resolve_direct_snapshot_url(
                 camera=camera,
@@ -342,8 +414,8 @@ class LprVlmClient:
                     box=box,
                     detect_width=detect_width,
                     detect_height=detect_height,
-                    max_width=self._cfg.crop_max_width,
-                    max_height=self._cfg.crop_max_height,
+                    max_width=max_w,
+                    max_height=max_h,
                     padding_ratio=self._cfg.crop_padding_ratio,
                 )
                 return cropped_jpg, crop_size, "vlm_direct_url"
@@ -370,16 +442,20 @@ class LprVlmClient:
                 )
                 if resp.status_code == 200 and resp.content:
                     band_ratio = (
-                        0.0
-                        if label.strip().lower() == "license_plate"
-                        else self._cfg.bumper_band_start_ratio
+                        override_band_ratio
+                        if override_band_ratio is not None
+                        else (
+                            0.0
+                            if label.strip().lower() == "license_plate"
+                            else self._cfg.bumper_band_start_ratio
+                        )
                     )
                     cropped_jpg, crop_size = await asyncio.to_thread(
                         crop_car_snapshot_for_lpr,
                         resp.content,
                         bumper_band_start_ratio=band_ratio,
-                        max_width=self._cfg.crop_max_width,
-                        max_height=self._cfg.crop_max_height,
+                        max_width=max_w,
+                        max_height=max_h,
                     )
                     return cropped_jpg, crop_size, "vlm_ha_snapshot"
                 LOGGER.debug(
@@ -404,8 +480,8 @@ class LprVlmClient:
                 box=box,
                 detect_width=detect_width,
                 detect_height=detect_height,
-                max_width=self._cfg.crop_max_width,
-                max_height=self._cfg.crop_max_height,
+                max_width=max_w,
+                max_height=max_h,
                 padding_ratio=self._cfg.crop_padding_ratio,
             )
             return cropped_jpg, crop_size, "vlm_4k"
@@ -607,6 +683,171 @@ class LprVlmClient:
             event_id=event_id,
             plate=plate,
             confidence=confidence,
+            latency_ms=latency_ms,
+            crop_size=crop_size,
+            timestamp_iso=datetime.now(UTC).isoformat(),
+            source=source,
+        )
+
+    async def identify_vehicle(
+        self,
+        *,
+        camera: str,
+        event_id: str,
+        stream: str,
+        box: tuple[float, float, float, float] | None,
+        label: str = "car",
+        snapshot_url: str | None = None,
+        detect_width: int = 0,
+        detect_height: int = 0,
+        scene_context: str = "",
+        direction: str = "",
+        crop_max_width: int = 512,
+        crop_max_height: int = 384,
+        max_tokens: int = 180,
+        plate_regex: str | None = None,
+        min_vlm_confidence: float | None = None,
+        stop_event: asyncio.Event | None = None,
+        on_retry: RetryCallback | None = None,
+    ) -> VehicleIdentification | None:
+        """Single-concurrency VLM call extracting conclusive vehicle identifiers + 1-line prose.
+
+        Reuses the configured LPR VLM endpoint, semaphore, and doorbell-duplex preemption
+        independently of `lpr_vlm.enabled` when `vehicle_identifier.enabled` is true.
+        """
+        if not self._cfg.base_url.strip():
+            return None
+        if await self._check_doorbell_busy(camera, fresh=False, phase="vehicle-pre-lock"):
+            return None
+        t0 = time.perf_counter()
+        fetched = await self._fetch_cropped_image(
+            camera=camera,
+            event_id=event_id,
+            stream=stream,
+            snapshot_url=snapshot_url,
+            box=box,
+            detect_width=detect_width,
+            detect_height=detect_height,
+            label=label,
+            override_max_width=crop_max_width,
+            override_max_height=crop_max_height,
+            override_band_ratio=0.0,
+        )
+        if fetched is None:
+            return None
+        cropped_jpg, crop_size, source = fetched
+
+        context_clause = f" Scene context: {scene_context.strip()}." if scene_context.strip() else ""
+        dir_clause = f" Observed motion direction: {direction}." if direction and direction != "unknown" else ""
+        prompt_text = (
+            "Inspect the main centered foreground vehicle (ignore partial/background parked vehicles near edges)."
+            f"{context_clause}{dir_clause} "
+            "Reply ONLY with a single JSON object with keys: "
+            "plate, plate_confidence, color, make, model, body_style, commercial_brand, distinguishing_marks, prose. "
+            'Use "" for unknown strings and 0.0 for unknown plate_confidence (do not guess). '
+            "prose must be 1 concise factual sentence describing the moving or arriving vehicle."
+        )
+
+        async with self._semaphore:
+            if stop_event is not None and stop_event.is_set():
+                return None
+            if await self._check_doorbell_busy(camera, fresh=True, phase="vehicle-post-lock"):
+                return None
+            b64 = base64.b64encode(cropped_jpg).decode("ascii")
+            payload = {
+                "model": self._cfg.model_id,
+                "temperature": 0.0,
+                "max_tokens": max_tokens,
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            {"type": "text", "text": prompt_text},
+                        ],
+                    }
+                ],
+            }
+            vlm_url = f"{self._cfg.base_url.rstrip('/')}/v1/chat/completions"
+            max_attempts = max(0, self._cfg.max_retries) + 1
+            vlm_resp: httpx.Response | None = None
+            for attempt in range(max_attempts):
+                if stop_event is not None and stop_event.is_set():
+                    return None
+                if attempt > 0 and on_retry is not None:
+                    on_retry()
+                try:
+                    vlm_resp = await self._client.post(vlm_url, json=payload)
+                    vlm_resp.raise_for_status()
+                    break
+                except _RETRYABLE_VLM_ERRORS:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    backoff = self._cfg.retry_backoff_seconds
+                    if backoff > 0.0:
+                        if stop_event is not None:
+                            try:
+                                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                            except TimeoutError:
+                                pass
+                            else:
+                                return None
+                        else:
+                            await asyncio.sleep(backoff)
+                    if await self._check_doorbell_busy(camera, fresh=True, phase="vehicle-pre-retry"):
+                        return None
+            assert vlm_resp is not None
+            body = vlm_resp.json()
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        content = ""
+        choices = body.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg, dict):
+                content = str(msg.get("content") or "")
+
+        parsed = parse_vehicle_identification_response(
+            content,
+            plate_regex=plate_regex or self._cfg.plate_regex,
+            min_confidence=self._cfg.min_vlm_confidence if min_vlm_confidence is None else min_vlm_confidence,
+        )
+        if parsed is None:
+            LOGGER.info(
+                "[vehicle-id:%s] unparseable response (source=%s, latency_ms=%.1f, crop=%dx%d)",
+                camera,
+                source,
+                latency_ms,
+                crop_size[0],
+                crop_size[1],
+            )
+            return None
+
+        LOGGER.info(
+            "[vehicle-id:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=%s, make=%s)",
+            camera,
+            source,
+            latency_ms,
+            crop_size[0],
+            crop_size[1],
+            bool(parsed["plate"]),
+            parsed["make"] or "unknown",
+        )
+        return VehicleIdentification(
+            camera=camera,
+            event_id=event_id,
+            plate=parsed["plate"],
+            plate_confidence=parsed["plate_confidence"],
+            plate_source="vlm" if parsed["plate"] else "",
+            color=parsed["color"],
+            make=parsed["make"],
+            model=parsed["model"],
+            body_style=parsed["body_style"],
+            commercial_brand=parsed["commercial_brand"],
+            distinguishing_marks=parsed["distinguishing_marks"],
+            prose=parsed["prose"],
             latency_ms=latency_ms,
             crop_size=crop_size,
             timestamp_iso=datetime.now(UTC).isoformat(),

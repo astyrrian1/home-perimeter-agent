@@ -237,6 +237,7 @@ class PersonEvent:
     license_plate: str | None = None
     license_plate_score: float | None = None
     box: tuple[float, float, float, float] | None = None
+    stationary: bool = False
 
 
 @dataclass(frozen=True)
