@@ -113,6 +113,7 @@ class SttConfig(BaseModel):
 
 
 class AudioSentinelConfig(BaseModel):
+    vad_sample_rate: Literal[8000, 16000] = 16000
     hpf_cutoff_hz: float = Field(default=250.0, gt=0.0, lt=8000.0)
     vad_threshold: float = Field(default=0.58, ge=0.0, le=1.0)
     min_speech_ms: int = Field(default=400, ge=32)

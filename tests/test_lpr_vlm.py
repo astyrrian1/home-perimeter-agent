@@ -133,6 +133,12 @@ def test_crop_frame_for_lpr_always_within_max_bounds(
         ('{"plate": "ABC1234", "confidence": 0.92}', ("ABC1234", 0.92)),
         ('```json\n{"plate": "ab-c 1234", "confidence": 0.81}\n```', ("ABC1234", 0.81)),
         ('{"plate": null, "confidence": 0.0}', None),
+        ('{"plate": "", "confidence": 0.0}', None),
+        ("null", None),
+        ('{"plate": "UNKNOWN", "confidence": 0.95}', None),
+        ('{"plate": "NULL", "confidence": 0.95}', None),
+        ('{"plate": "NONE", "confidence": 0.95}', None),
+        ('{"plate": "UNREADABLE", "confidence": 0.95}', None),
         ('{"plate": "ABC1234", "confidence": 0.45}', None),  # below min_confidence
         ('{"plate": "4X4", "confidence": 0.99}', None),  # fails regex
         ("not json at all", None),

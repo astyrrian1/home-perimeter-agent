@@ -834,3 +834,50 @@ def test_silero_vad_preallocated_input_and_reset() -> None:
     assert float(np.abs(gate._inp).max()) == 0.0
     p1_again = gate.speech_probability(frame)
     assert p1_again == pytest.approx(p1, abs=1e-6)
+
+
+def test_silero_vad_8khz_mode_validation_decimation_and_config() -> None:
+    from pydantic import ValidationError
+
+    # Config defaults to 16000, accepts 8000, rejects unsupported rates.
+    assert AudioSentinelConfig().vad_sample_rate == 16000
+    assert AudioSentinelConfig(vad_sample_rate=8000).vad_sample_rate == 8000
+    with pytest.raises(ValidationError):
+        AudioSentinelConfig(vad_sample_rate=22050)  # type: ignore[arg-type]
+
+    if not ASSET_PATH.is_file():
+        pytest.skip("silero_vad_v5.onnx asset absent")
+
+    with pytest.raises(ValueError, match="vad_sample_rate"):
+        SileroVadGate(model_path=ASSET_PATH, vad_sample_rate=22050)
+
+    gate = SileroVadGate(model_path=ASSET_PATH, vad_sample_rate=8000)
+    assert gate._context.shape == (1, 32)
+    assert gate._inp.shape == (1, 288)
+    assert int(gate._sr) == 8000
+
+    # Spy on ONNX session inputs to verify 2:1 decimation and sr=8000.
+    captured: list[tuple[np.ndarray, int]] = []
+    real_run = gate._session.run
+
+    def _spy_run(output_names: object, feed: dict[str, np.ndarray]) -> object:
+        captured.append((feed["input"].copy(), int(feed["sr"])))
+        return real_run(output_names, feed)
+
+    gate._session.run = _spy_run
+    frame = (np.sin(np.linspace(0, 8, SILERO_WINDOW_SAMPLES)) * 4000).astype("<i2").tobytes()
+    p1 = gate.speech_probability(frame)
+    p2 = gate.speech_probability(frame)
+    assert 0.0 <= p1 <= 1.0
+    assert 0.0 <= p2 <= 1.0
+    assert len(captured) == 2
+    assert captured[0][0].shape == (1, 288)
+    assert captured[0][1] == 8000
+    assert captured[1][1] == 8000
+    # Second frame's leading 32-sample context equals trailing 32 samples of first decimated frame.
+    assert np.allclose(captured[1][0][0, :32], captured[0][0][0, -32:], atol=1e-6)
+
+    gate.reset()
+    assert float(np.abs(gate._context).max()) == 0.0
+    assert float(np.abs(gate._inp).max()) == 0.0
+    assert gate.speech_probability(frame) == pytest.approx(p1, abs=1e-6)

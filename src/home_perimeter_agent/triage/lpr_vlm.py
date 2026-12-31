@@ -165,6 +165,11 @@ def crop_frame_for_lpr(
     return _encode_mjpeg_crop(crop, max_width=max_width, max_height=max_height)
 
 
+_NON_PLATE_TOKENS = frozenset(
+    {"NULL", "NONE", "UNKNOWN", "NA", "UNREADABLE", "EMPTY", "FALSE", "TRUE"}
+)
+
+
 def parse_vlm_plate_response(
     content: str,
     *,
@@ -196,7 +201,7 @@ def parse_vlm_plate_response(
     if not isinstance(raw_plate, str):
         return None
     normalized = re.sub(r"[^A-Z0-9]", "", raw_plate.upper())
-    if not normalized or not re.fullmatch(plate_regex, normalized):
+    if not normalized or normalized in _NON_PLATE_TOKENS or not re.fullmatch(plate_regex, normalized):
         return None
 
     raw_conf = parsed.get("confidence", 0.0)
@@ -480,8 +485,9 @@ class LprVlmClient:
                             {
                                 "type": "text",
                                 "text": (
-                                    "Read any vehicle license plate clearly visible. "
-                                    'Reply ONLY JSON: {"plate": "ABC1234" or null, "confidence": 0.0}.'
+                                    "Read any visible license plate on the vehicle. "
+                                    'Reply ONLY with a single JSON object: {"plate": "ABC1234", "confidence": 0.9} '
+                                    'or {"plate": "", "confidence": 0.0} if unreadable.'
                                 ),
                             },
                         ],

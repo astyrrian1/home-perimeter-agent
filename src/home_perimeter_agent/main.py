@@ -707,7 +707,10 @@ class PerimeterSupervisor:
         for cam_id, cam_cfg in self.cfg.cameras.items():
             if not cam_cfg.audio.enabled:
                 continue
-            vad_gate = try_create_silero_vad_gate(model_path=self.settings.silero_vad_model_path)
+            vad_gate = try_create_silero_vad_gate(
+                model_path=self.settings.silero_vad_model_path,
+                vad_sample_rate=self.cfg.audio_sentinel.vad_sample_rate,
+            )
             if vad_gate is None:
                 LOGGER.warning("Skipping audio worker for %s (Silero VAD unavailable)", cam_id)
                 continue

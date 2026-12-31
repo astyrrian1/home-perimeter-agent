@@ -97,18 +97,26 @@ class SileroVadGate:
         model_path: Path | None = None,
         verify_sha256: bool = True,
         expected_sha256: str = SILERO_VAD_SHA256,
+        vad_sample_rate: int = SILERO_SAMPLE_RATE,
     ) -> None:
+        if vad_sample_rate not in (8000, SILERO_SAMPLE_RATE):
+            raise ValueError(
+                f"vad_sample_rate must be 8000 or {SILERO_SAMPLE_RATE}, got {vad_sample_rate}"
+            )
         path = resolve_silero_model_path(model_path)
         self.model_path = path
+        self.vad_sample_rate = int(vad_sample_rate)
         self._session: Any = _get_or_create_ort_session(
             path,
             verify_sha256=verify_sha256,
             expected_sha256=expected_sha256,
         )
-        self._sr = np.array(SILERO_SAMPLE_RATE, dtype=np.int64)
+        self._ctx_samples = 32 if self.vad_sample_rate == 8000 else SILERO_CONTEXT_SAMPLES
+        self._model_win_samples = 256 if self.vad_sample_rate == 8000 else SILERO_WINDOW_SAMPLES
+        self._sr = np.array(self.vad_sample_rate, dtype=np.int64)
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = np.zeros((1, SILERO_CONTEXT_SAMPLES), dtype=np.float32)
-        self._inp = np.zeros((1, SILERO_CONTEXT_SAMPLES + SILERO_WINDOW_SAMPLES), dtype=np.float32)
+        self._context = np.zeros((1, self._ctx_samples), dtype=np.float32)
+        self._inp = np.zeros((1, self._ctx_samples + self._model_win_samples), dtype=np.float32)
         self._pending = np.empty(0, dtype=np.float32)
         self._last_prob = 0.0
 
@@ -130,18 +138,20 @@ class SileroVadGate:
         peak_prob: float | None = None
         offset = 0
         inp = self._inp
-        ctx_n = SILERO_CONTEXT_SAMPLES
+        ctx_n = self._ctx_samples
         win_n = SILERO_WINDOW_SAMPLES
+        decimate = self.vad_sample_rate == 8000
         while offset + win_n <= buf.size:
             window = buf[offset : offset + win_n]
+            model_window = 0.5 * (window[0::2] + window[1::2]) if decimate else window
             inp[0, :ctx_n] = self._context[0]
-            inp[0, ctx_n:] = window
+            inp[0, ctx_n:] = model_window
             out, next_state = self._session.run(
                 None,
                 {"input": inp, "state": self._state, "sr": self._sr},
             )
             self._state = next_state
-            self._context[0, :] = window[-ctx_n:]
+            self._context[0, :] = model_window[-ctx_n:]
             prob = float(out.squeeze())
             self._last_prob = prob
             peak_prob = prob if peak_prob is None else max(peak_prob, prob)
@@ -155,10 +165,15 @@ def try_create_silero_vad_gate(
     *,
     model_path: Path | None = None,
     verify_sha256: bool = True,
+    vad_sample_rate: int = SILERO_SAMPLE_RATE,
 ) -> SileroVadGate | None:
     """Create SileroVadGate or log clearly and return None if unavailable."""
     try:
-        return SileroVadGate(model_path=model_path, verify_sha256=verify_sha256)
+        return SileroVadGate(
+            model_path=model_path,
+            verify_sha256=verify_sha256,
+            vad_sample_rate=vad_sample_rate,
+        )
     except Exception as exc:
         LOGGER.error("Silero VAD v5 unavailable (%s); audio sentinel degraded", exc)
         return None
