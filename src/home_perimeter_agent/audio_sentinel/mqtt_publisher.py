@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 from ..triage.policy import AudioAnomalyEvent
@@ -62,4 +63,13 @@ class AudioMqttPublisher:
         }
         if event.snapshot_url:
             payload["snapshot_url"] = event.snapshot_url
-        self._publish(self.state_topic(event.camera), json.dumps(payload), retain=False, qos=1)
+        self._publish(self.state_topic(event.camera), json.dumps(payload), retain=True, qos=1)
+
+    def publish_idle(self, camera: str) -> None:
+        payload = {
+            "camera": camera,
+            "transcript": "Listening",
+            "status": "idle",
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        self._publish(self.state_topic(camera), json.dumps(payload), retain=True, qos=1)

@@ -266,11 +266,23 @@ def test_lpr_mqtt_publisher_discovery_and_state_payload() -> None:
 
     state_topic, state_body, state_retain, state_qos = published[1]
     assert state_topic == "perimeter/lpr/driveway_side"
-    assert state_retain is False
+    assert state_retain is True
     assert state_qos == 1
     state = json.loads(state_body)
     assert state["plate"] == "ABC1234"
     assert state["source"] == "vlm_4k"
+
+    publisher.publish_idle("driveway_side")
+    assert len(published) == 3
+    idle_topic, idle_body, idle_retain, idle_qos = published[2]
+    assert idle_topic == "perimeter/lpr/driveway_side"
+    assert idle_retain is True
+    assert idle_qos == 1
+    idle_state = json.loads(idle_body)
+    assert idle_state["camera"] == "driveway_side"
+    assert idle_state["plate"] == "None"
+    assert idle_state["status"] == "idle"
+    assert idle_state["timestamp"]
 
 
 async def test_supervisor_schedules_vlm_second_pass_and_gates_context_push() -> None:

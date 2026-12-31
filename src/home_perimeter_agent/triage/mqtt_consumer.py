@@ -195,9 +195,11 @@ class FrigateMqttConsumer:
         password: str = "",
         client_id: str = "home-perimeter-agent",
         topic_prefix: str = "frigate",
+        state_topics: tuple[str, ...] = (),
         on_review: ReviewCallback | None = None,
         on_event: PersonCallback | None = None,
         on_connect: ConnectCallback | None = None,
+        on_retained_state: Callable[[str], None] | None = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -207,9 +209,11 @@ class FrigateMqttConsumer:
         self._topic_prefix = topic_prefix.strip().rstrip("/") or "frigate"
         self._reviews_topic = f"{self._topic_prefix}/reviews"
         self._events_topic = f"{self._topic_prefix}/events"
+        self._state_topics = tuple(t for t in state_topics if t)
         self._on_review = on_review
         self._on_event = on_event
         self._on_connect = on_connect
+        self._on_retained_state = on_retained_state
         self._client: mqtt.Client | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._connected = False
@@ -261,6 +265,8 @@ class FrigateMqttConsumer:
         if self._connected:
             client.subscribe(self._reviews_topic)
             client.subscribe(self._events_topic)
+            for state_topic in self._state_topics:
+                client.subscribe(state_topic)
             LOGGER.info(
                 "Connected to MQTT %s:%d and subscribed to %s topics",
                 self._host,
@@ -299,3 +305,8 @@ class FrigateMqttConsumer:
             if event is not None:
                 fut = asyncio.run_coroutine_threadsafe(self._on_event(event), self._loop)
                 fut.add_done_callback(_log_future_exception)
+        elif msg.retain and msg.payload and self._on_retained_state is not None:
+            try:
+                self._on_retained_state(topic)
+            except Exception:
+                LOGGER.debug("on_retained_state callback failed for %s", topic, exc_info=True)

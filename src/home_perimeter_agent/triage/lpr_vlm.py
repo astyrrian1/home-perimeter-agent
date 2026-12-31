@@ -515,4 +515,13 @@ class LprMqttPublisher:
             "timestamp": result.timestamp_iso,
             "source": result.source,
         }
-        self._publish(self.state_topic(result.camera), json.dumps(payload), retain=False, qos=1)
+        self._publish(self.state_topic(result.camera), json.dumps(payload), retain=True, qos=1)
+
+    def publish_idle(self, camera: str) -> None:
+        payload = {
+            "camera": camera,
+            "plate": "None",
+            "status": "idle",
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        self._publish(self.state_topic(camera), json.dumps(payload), retain=True, qos=1)

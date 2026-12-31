@@ -302,6 +302,9 @@ class PerimeterSupervisor:
         self._tasks: list[asyncio.Task[Any]] = []
         self._lpr_tasks: set[asyncio.Task[Any]] = set()
         self._lpr_last_run: dict[str, float] = {}
+        self._seen_retained_topics: set[str] = set()
+        self._idle_seed_task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._session_lock = asyncio.Lock()
         self._action_dedupe = BoundedTtlDedupe()
         self._active_session_id: str | None = None
@@ -338,6 +341,9 @@ class PerimeterSupervisor:
             notify_kind=self.backends["notifications_backend"],
             lighting_kind=self.backends["lighting_backend"],
         )
+        audio_prefix = cfg.audio_sentinel.mqtt_prefix.strip().rstrip("/")
+        lpr_prefix = cfg.lpr_vlm.mqtt_prefix.strip().rstrip("/")
+        state_topics = tuple(dict.fromkeys(p + "/+" for p in (audio_prefix, lpr_prefix) if p))
         self.mqtt = FrigateMqttConsumer(
             host=settings.mqtt_host,
             port=settings.mqtt_port,
@@ -345,9 +351,11 @@ class PerimeterSupervisor:
             password=settings.mqtt_password.get_secret_value(),
             client_id=settings.mqtt_client_id,
             topic_prefix=cfg.event_source.mqtt_topic_prefix,
+            state_topics=state_topics,
             on_review=self._on_review,
             on_event=self._on_person_event,
             on_connect=self._on_mqtt_connect,
+            on_retained_state=self._on_retained_state,
         )
         self.audio_publisher = AudioMqttPublisher(
             self.mqtt.publish,
@@ -385,8 +393,14 @@ class PerimeterSupervisor:
         """Fail-closed check: requires hydrated state backend AND audio sentinel toggle ON."""
         return self.state_backend.hydrated and self.snapshot().toggles.can_audio_sentinel()
 
+    def _on_retained_state(self, topic: str) -> None:
+        if self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._seen_retained_topics.add, topic)
+        else:
+            self._seen_retained_topics.add(topic)
+
     def _on_mqtt_connect(self) -> None:
-        """Publish MQTT Discovery (if configured) after initial connect and reconnect."""
+        """Publish MQTT Discovery (if configured) and seed missing retained idle states."""
         for cam_id, cam_cfg in self.cfg.cameras.items():
             if cam_cfg.audio.enabled:
                 self.audio_publisher.publish_discovery(cam_id, cam_cfg.display_name)
@@ -394,6 +408,38 @@ class PerimeterSupervisor:
                 cam_cfg.lpr_vlm_stream or cam_cfg.lpr_vlm_snapshot_url
             ):
                 self.lpr_publisher.publish_discovery(cam_id, cam_cfg.display_name)
+        if self._loop is not None and not self._loop.is_closed():
+
+            def _schedule_seed() -> None:
+                if self._stop_event.is_set():
+                    return
+                self._seen_retained_topics.clear()
+                if self._idle_seed_task is not None and not self._idle_seed_task.done():
+                    self._idle_seed_task.cancel()
+                self._idle_seed_task = asyncio.create_task(self._seed_missing_idle_states())
+
+            self._loop.call_soon_threadsafe(_schedule_seed)
+
+    async def _seed_missing_idle_states(self, *, delay_seconds: float = 1.5) -> None:
+        """Seed retained idle states for enabled sensors lacking a retained broker payload."""
+        if delay_seconds > 0.0:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay_seconds)
+            if self._stop_event.is_set():
+                return
+        for cam_id, cam_cfg in self.cfg.cameras.items():
+            if cam_cfg.audio.enabled:
+                topic = self.audio_publisher.state_topic(cam_id)
+                if topic not in self._seen_retained_topics:
+                    self._seen_retained_topics.add(topic)
+                    self.audio_publisher.publish_idle(cam_id)
+            if self.cfg.lpr_vlm.enabled and (
+                cam_cfg.lpr_vlm_stream or cam_cfg.lpr_vlm_snapshot_url
+            ):
+                topic = self.lpr_publisher.state_topic(cam_id)
+                if topic not in self._seen_retained_topics:
+                    self._seen_retained_topics.add(topic)
+                    self.lpr_publisher.publish_idle(cam_id)
 
     async def _reconcile_active_session(self) -> None:
         """Reconcile cached local session state against the configured voice backend."""
@@ -411,6 +457,7 @@ class PerimeterSupervisor:
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
+        self._loop = loop
         self._stop_event.clear()
         if self.backends["event_source_backend"] != "webhook":
             self.mqtt.start(loop)
@@ -438,6 +485,11 @@ class PerimeterSupervisor:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        if self._idle_seed_task is not None and not self._idle_seed_task.done():
+            self._idle_seed_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._idle_seed_task
+        self._idle_seed_task = None
         self.mqtt.stop()
         for task in self._tasks:
             task.cancel()
@@ -569,6 +621,7 @@ class PerimeterSupervisor:
         if result is None:
             return
         self.metrics.lpr_vlm_rescued += 1
+        self._seen_retained_topics.add(self.lpr_publisher.state_topic(result.camera))
         self.lpr_publisher.publish_plate(result)
         if (
             cam.arrival_context_source
@@ -639,6 +692,7 @@ class PerimeterSupervisor:
         snap = self.snapshot()
 
         self.metrics.audio_anomalies += 1
+        self._seen_retained_topics.add(self.audio_publisher.state_topic(event.camera))
         self.audio_publisher.publish_anomaly(event)
         decision = evaluate_audio_anomaly(event, snap, self.cfg, templates=self.templates)
         if decision.suppressed:

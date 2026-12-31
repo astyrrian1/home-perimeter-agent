@@ -224,8 +224,96 @@ def test_audio_mqtt_publisher_discovery_and_event() -> None:
     disc = json.loads(published[0][1])
     assert disc["state_topic"] == "perimeter/audio/backyard"
     assert published[1][0] == "perimeter/audio/backyard"
+    assert published[1][2] is True
     body = json.loads(published[1][1])
     assert body["transcript"] == "check that gate"
+
+    publisher.publish_idle("backyard")
+    assert len(published) == 3
+    assert published[2][0] == "perimeter/audio/backyard"
+    assert published[2][2] is True
+    assert published[2][3] == 1
+    idle_body = json.loads(published[2][1])
+    assert idle_body["camera"] == "backyard"
+    assert idle_body["transcript"] == "Listening"
+    assert idle_body["status"] == "idle"
+    assert idle_body["timestamp"]
+
+
+async def test_mqtt_idle_seeding_preserves_retained_and_live_states() -> None:
+    from home_perimeter_agent.main import PerimeterSupervisor
+    from home_perimeter_agent.settings import (
+        CameraAudioConfig,
+        CameraConfig,
+        PerimeterConfig,
+        Settings,
+    )
+
+    cfg = PerimeterConfig(
+        cameras={
+            "cam_a": CameraConfig(
+                display_name="Cam A",
+                audio=CameraAudioConfig(enabled=True, rtsp_url="rtsp://198.51.100.1/a"),
+            ),
+            "cam_b": CameraConfig(
+                display_name="Cam B",
+                audio=CameraAudioConfig(enabled=True, rtsp_url="rtsp://198.51.100.1/b"),
+            ),
+            "cam_c": CameraConfig(
+                display_name="Cam C",
+                audio=CameraAudioConfig(enabled=True, rtsp_url="rtsp://198.51.100.1/c"),
+            ),
+        }
+    )
+    sup = PerimeterSupervisor(Settings(_env_file=None, ha_url="", mqtt_host=""), cfg)  # type: ignore[call-arg]
+    published: list[tuple[str, str, bool, int]] = []
+
+    def _capture_publish(t: str, p: str, *, retain: bool = False, qos: int = 0) -> None:
+        published.append((t, p, retain, qos))
+
+    sup.audio_publisher._publish = _capture_publish
+    sup.lpr_publisher._publish = _capture_publish
+    sup._loop = asyncio.get_running_loop()
+    # Cam B already has a retained message from broker; Cam C emits live anomaly during grace window
+    sup._on_retained_state(sup.audio_publisher.state_topic("cam_b"))
+    await asyncio.sleep(0)
+    sup.ha_client._hydrated = True
+    sup.ha_client.store.update(cfg.house.toggles.audio_sentinel_enabled, "on")
+    sup.ha_client.store.update(cfg.house.quiet_hours_entity, "on")
+    live_event = AudioAnomalyEvent(
+        camera="cam_c",
+        transcript="hello there neighbor",
+        duration_ms=1100,
+        vad_peak=0.88,
+        timestamp_iso="2026-12-30T23:00:00+00:00",
+    )
+
+    async def fake_duplex() -> bool:
+        return False
+
+    sup.voice_client.is_duplex_active = fake_duplex  # type: ignore[method-assign]
+    await sup._on_audio_anomaly(live_event)
+    await sup._seed_missing_idle_states(delay_seconds=0.0)
+
+    audio_topics = [t for t, _, _, _ in published]
+    assert audio_topics.count("perimeter/audio/cam_a") == 1
+    assert json.loads(published[1][1])["transcript"] == "Listening"
+    assert "perimeter/audio/cam_b" not in audio_topics
+    assert audio_topics.count("perimeter/audio/cam_c") == 1
+    assert json.loads(published[0][1])["transcript"] == "hello there neighbor"
+
+    # Reconnect clears stale retained tracking before retained frames arrive
+    sup._on_mqtt_connect()
+    await asyncio.sleep(0)
+    assert sup._seen_retained_topics == set()
+    assert sup._idle_seed_task is not None
+
+    # After stop(), reconnect does not schedule a new idle-seed task
+    await sup.stop()
+    assert sup._idle_seed_task is None
+    sup._on_mqtt_connect()
+    await asyncio.sleep(0)
+    assert sup._idle_seed_task is None
 
 
 def test_silero_missing_asset_fallback_and_shared_session(tmp_path: Path) -> None:
