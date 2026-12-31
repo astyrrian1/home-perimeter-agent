@@ -881,3 +881,56 @@ def test_silero_vad_8khz_mode_validation_decimation_and_config() -> None:
     assert float(np.abs(gate._context).max()) == 0.0
     assert float(np.abs(gate._inp).max()) == 0.0
     assert gate.speech_probability(frame) == pytest.approx(p1, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_mqtt_consumer_skips_retained_idle_but_preserves_real_and_non_json() -> None:
+    from home_perimeter_agent.triage.mqtt_consumer import FrigateMqttConsumer
+
+    seen: list[str] = []
+    consumer = FrigateMqttConsumer(
+        host="",
+        port=1883,
+        on_retained_state=seen.append,
+    )
+    consumer._loop = asyncio.get_running_loop()
+
+    def _msg(topic: str, payload: bytes, *, retain: bool = True) -> object:
+        return type(
+            "_Msg",
+            (),
+            {"topic": topic, "payload": payload, "retain": retain},
+        )()
+
+    # Retained idle payload is skipped so startup refreshes idle timestamp.
+    consumer._handle_message(
+        None,  # type: ignore[arg-type]
+        None,
+        _msg(  # type: ignore[arg-type]
+            "perimeter/audio/cam_a",
+            json.dumps(
+                {
+                    "transcript": "Listening",
+                    "status": "idle",
+                    "timestamp": "2026-12-30T00:00:00+00:00",
+                }
+            ).encode(),
+        ),
+    )
+    # Retained real transcript is preserved.
+    consumer._handle_message(
+        None,  # type: ignore[arg-type]
+        None,
+        _msg(  # type: ignore[arg-type]
+            "perimeter/audio/cam_b",
+            json.dumps({"transcript": "hello there", "duration_ms": 900}).encode(),
+        ),
+    )
+    # Retained non-JSON bytes are preserved (fail-safe).
+    consumer._handle_message(
+        None,  # type: ignore[arg-type]
+        None,
+        _msg("perimeter/audio/cam_c", b"raw-opaque-state"),  # type: ignore[arg-type]
+    )
+
+    assert seen == ["perimeter/audio/cam_b", "perimeter/audio/cam_c"]

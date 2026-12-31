@@ -320,6 +320,12 @@ class FrigateMqttConsumer:
                 fut.add_done_callback(_log_future_exception)
         elif msg.retain and msg.payload and self._on_retained_state is not None:
             try:
+                parsed = json.loads(msg.payload)
+            except (ValueError, UnicodeDecodeError):
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("status") == "idle":
+                return
+            try:
                 self._on_retained_state(topic)
             except Exception:
                 LOGGER.debug("on_retained_state callback failed for %s", topic, exc_info=True)

@@ -485,7 +485,8 @@ class LprVlmClient:
                             {
                                 "type": "text",
                                 "text": (
-                                    "Read any visible license plate on the vehicle. "
+                                    "Read the license plate on the main centered foreground vehicle "
+                                    "(ignore any partial or background parked vehicles near the image edges). "
                                     'Reply ONLY with a single JSON object: {"plate": "ABC1234", "confidence": 0.9} '
                                     'or {"plate": "", "confidence": 0.0} if unreadable.'
                                 ),
