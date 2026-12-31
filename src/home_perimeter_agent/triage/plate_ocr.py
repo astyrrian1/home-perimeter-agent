@@ -139,7 +139,14 @@ def _resolve_cached_model_files(model_name: str) -> tuple[Path, Path] | None:
 
 
 def _default_recognizer_factory(model_name: str) -> Any:
+    import onnxruntime as ort
     from fast_plate_ocr import LicensePlateRecognizer
+
+    # Prevent ORT default thread-pool oversubscription/spin-wait inside many-core containers.
+    sess_options = ort.SessionOptions()
+    sess_options.intra_op_num_threads = 2
+    sess_options.inter_op_num_threads = 1
+    sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
     cached = _resolve_cached_model_files(model_name)
     if cached is not None:
@@ -148,10 +155,12 @@ def _default_recognizer_factory(model_name: str) -> Any:
             onnx_model_path=onnx_path,
             plate_config_path=cfg_path,
             providers=["CPUExecutionProvider"],
+            sess_options=sess_options,
         )
     return LicensePlateRecognizer(
         model_name,
         providers=["CPUExecutionProvider"],
+        sess_options=sess_options,
     )
 
 
