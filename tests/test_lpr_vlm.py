@@ -280,7 +280,7 @@ def test_lpr_mqtt_publisher_discovery_and_state_payload() -> None:
     assert idle_qos == 1
     idle_state = json.loads(idle_body)
     assert idle_state["camera"] == "driveway_side"
-    assert idle_state["plate"] == "None"
+    assert idle_state["plate"] == "Idle"
     assert idle_state["status"] == "idle"
     assert idle_state["timestamp"]
 

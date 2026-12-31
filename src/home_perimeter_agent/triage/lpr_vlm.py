@@ -520,7 +520,7 @@ class LprMqttPublisher:
     def publish_idle(self, camera: str) -> None:
         payload = {
             "camera": camera,
-            "plate": "None",
+            "plate": "Idle",
             "status": "idle",
             "timestamp": datetime.now(UTC).isoformat(),
         }
