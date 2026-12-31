@@ -189,6 +189,47 @@ _NON_PLATE_TOKENS = frozenset(
     {"NULL", "NONE", "UNKNOWN", "NA", "UNREADABLE", "EMPTY", "FALSE", "TRUE", "IDLE"}
 )
 
+_OEM_MAKE_TOKENS = frozenset(
+    {
+        "acura",
+        "audi",
+        "bmw",
+        "buick",
+        "cadillac",
+        "chevrolet",
+        "chevy",
+        "chrysler",
+        "dodge",
+        "ford",
+        "genesis",
+        "gmc",
+        "honda",
+        "hyundai",
+        "infiniti",
+        "jaguar",
+        "jeep",
+        "kia",
+        "land rover",
+        "lexus",
+        "lincoln",
+        "mazda",
+        "mercedes",
+        "mercedes-benz",
+        "mini",
+        "mitsubishi",
+        "nissan",
+        "porsche",
+        "ram",
+        "rivian",
+        "subaru",
+        "tesla",
+        "toyota",
+        "volkswagen",
+        "vw",
+        "volvo",
+    }
+)
+
 
 def _extract_json_object(content: str) -> dict[str, Any] | None:
     cleaned = re.sub(r"<think>.*?</think>", " ", content or "", flags=re.DOTALL | re.IGNORECASE)
@@ -270,14 +311,20 @@ def parse_vehicle_identification_response(
         return None
     plate_info = _parse_plate_fields(parsed, plate_regex=plate_regex, min_confidence=min_confidence)
     plate, plate_conf = plate_info if plate_info is not None else ("", 0.0)
+    make = _clean_text_field(parsed.get("make"), max_len=40)
+    commercial_brand = _clean_text_field(parsed.get("commercial_brand"), max_len=40)
+    if commercial_brand:
+        cb_low = commercial_brand.lower()
+        if cb_low == make.lower() or cb_low in _OEM_MAKE_TOKENS:
+            commercial_brand = ""
     return {
         "plate": plate,
         "plate_confidence": plate_conf,
         "color": _clean_text_field(parsed.get("color"), max_len=40),
-        "make": _clean_text_field(parsed.get("make"), max_len=40),
+        "make": make,
         "model": _clean_text_field(parsed.get("model"), max_len=40),
         "body_style": _clean_text_field(parsed.get("body_style"), max_len=40).lower(),
-        "commercial_brand": _clean_text_field(parsed.get("commercial_brand"), max_len=40),
+        "commercial_brand": commercial_brand,
         "distinguishing_marks": _clean_text_field(parsed.get("distinguishing_marks"), max_len=120),
         "prose": _clean_text_field(parsed.get("prose"), max_len=240),
     }
@@ -707,8 +754,10 @@ class LprVlmClient:
         max_tokens: int = 180,
         plate_regex: str | None = None,
         min_vlm_confidence: float | None = None,
+        allow_vlm_plate: bool = True,
         stop_event: asyncio.Event | None = None,
         on_retry: RetryCallback | None = None,
+        on_complete: CompleteCallback | None = None,
     ) -> VehicleIdentification | None:
         """Single-concurrency VLM call extracting conclusive vehicle identifiers + 1-line prose.
 
@@ -739,11 +788,20 @@ class LprVlmClient:
 
         context_clause = f" Scene context: {scene_context.strip()}." if scene_context.strip() else ""
         dir_clause = f" Observed motion direction: {direction}." if direction and direction != "unknown" else ""
+        plate_rule = (
+            "ONLY set plate and plate_confidence if EVERY single character on the plate is razor-sharp and unmistakable; "
+            'if any character is blurry, small, or uncertain, output "" and 0.0.'
+            if allow_vlm_plate
+            else 'Set plate to "" and plate_confidence to 0.0.'
+        )
         prompt_text = (
             "Inspect the main centered foreground vehicle (ignore partial/background parked vehicles near edges)."
             f"{context_clause}{dir_clause} "
             "Reply ONLY with a single JSON object with keys: "
             "plate, plate_confidence, color, make, model, body_style, commercial_brand, distinguishing_marks, prose. "
+            'commercial_brand is ONLY for business/delivery fleet livery (e.g., Amazon, UPS, FedEx, USPS, utility, contractor) — '
+            'NEVER put the automaker/make in commercial_brand (leave "" for ordinary passenger vehicles). '
+            f"{plate_rule} "
             'Use "" for unknown strings and 0.0 for unknown plate_confidence (do not guess). '
             "prose must be 1 concise factual sentence describing the moving or arriving vehicle."
         )
@@ -815,6 +873,8 @@ class LprVlmClient:
             min_confidence=self._cfg.min_vlm_confidence if min_vlm_confidence is None else min_vlm_confidence,
         )
         if parsed is None:
+            if on_complete is not None:
+                on_complete(latency_ms, False)
             LOGGER.info(
                 "[vehicle-id:%s] unparseable response (source=%s, latency_ms=%.1f, crop=%dx%d)",
                 camera,
@@ -824,6 +884,13 @@ class LprVlmClient:
                 crop_size[1],
             )
             return None
+
+        if not allow_vlm_plate:
+            parsed["plate"] = ""
+            parsed["plate_confidence"] = 0.0
+
+        if on_complete is not None:
+            on_complete(latency_ms, bool(parsed["plate"]))
 
         LOGGER.info(
             "[vehicle-id:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=%s, make=%s)",

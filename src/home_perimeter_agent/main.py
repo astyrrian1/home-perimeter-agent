@@ -1242,8 +1242,10 @@ class PerimeterSupervisor:
                     max_tokens=vcfg.max_tokens,
                     plate_regex=vcfg.plate_regex,
                     min_vlm_confidence=vcfg.min_vlm_confidence,
+                    allow_vlm_plate=(cam.vehicle_id_allow_vlm_plate or entered_driveway),
                     stop_event=self._stop_event,
                     on_retry=self.metrics.record_lpr_retry,
+                    on_complete=self.metrics.record_lpr_complete,
                 )
             except Exception:
                 self.metrics.errors += 1

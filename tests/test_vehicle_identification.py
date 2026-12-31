@@ -443,3 +443,120 @@ async def test_peak_area_preserved_across_fast_exiting_car_end_event() -> None:
     assert "fast-1" not in sup._vehicle_max_area
     assert "tiny-1" not in sup._vehicle_max_area
     await sup.stop()
+
+
+def test_oem_commercial_brand_stripped_while_delivery_preserved() -> None:
+    for oem in ("Honda", "Acura", "Subaru", "Ford", "Genesis"):
+        parsed = parse_vehicle_identification_response(
+            json.dumps(
+                {
+                    "plate": "",
+                    "plate_confidence": 0.0,
+                    "color": "white",
+                    "make": oem,
+                    "model": "SUV",
+                    "body_style": "suv",
+                    "commercial_brand": oem,
+                    "prose": f"White {oem}.",
+                }
+            ),
+            plate_regex=r"^[A-Z0-9]{5,8}$",
+            min_confidence=0.70,
+        )
+        assert parsed is not None
+        assert parsed["commercial_brand"] == ""
+
+    # Even a mismatched passenger OEM (e.g., Honda on a Genesis) is stripped.
+    mismatched = parse_vehicle_identification_response(
+        json.dumps({"make": "Genesis", "commercial_brand": "Honda", "body_style": "suv"}),
+        plate_regex=r"^[A-Z0-9]{5,8}$",
+        min_confidence=0.70,
+    )
+    assert mismatched is not None
+    assert mismatched["commercial_brand"] == ""
+
+    # Real fleet/delivery livery is preserved.
+    fleet = parse_vehicle_identification_response(
+        json.dumps({"make": "Ford", "model": "Transit", "commercial_brand": "UPS", "body_style": "van"}),
+        plate_regex=r"^[A-Z0-9]{5,8}$",
+        min_confidence=0.70,
+    )
+    assert fleet is not None
+    assert fleet["commercial_brand"] == "UPS"
+
+
+@pytest.mark.asyncio
+async def test_allow_vlm_plate_false_enforced_and_on_complete_metrics() -> None:
+    import io
+
+    import av
+    import numpy as np
+
+    from home_perimeter_agent.triage.lpr_vlm import LprVlmClient
+
+    buf = io.BytesIO()
+    arr = np.full((64, 64, 3), 180, dtype=np.uint8)
+    vf = av.VideoFrame.from_ndarray(arr, format="rgb24")
+    with av.open(buf, mode="w", format="mjpeg") as out:
+        st = out.add_stream("mjpeg", rate=1)
+        st.width = 64
+        st.height = 64
+        st.pix_fmt = "yuvj420p"
+        for pkt in st.encode(vf):
+            out.mux(pkt)
+        for pkt in st.encode():
+            out.mux(pkt)
+    jpg_bytes = buf.getvalue()
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        if "frame.jpeg" in str(req.url):
+            return httpx.Response(200, content=jpg_bytes, headers={"Content-Type": "image/jpeg"})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "plate": "GUESS9",
+                                    "plate_confidence": 0.95,
+                                    "color": "white",
+                                    "make": "Honda",
+                                    "model": "Accord",
+                                    "body_style": "sedan",
+                                    "commercial_brand": "Honda",
+                                    "prose": "White Honda Accord.",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client = LprVlmClient(
+        LprVlmConfig(
+            enabled=True,
+            snapshot_source="go2rtc",
+            go2rtc_base_url="http://127.0.0.1:1984",
+            base_url="http://127.0.0.1:13324",
+        ),
+        transport=httpx.MockTransport(_handler),
+    )
+    recorded: list[tuple[float, bool]] = []
+    ident = await client.identify_vehicle(
+        camera="garage_side",
+        event_id="ev-noplate",
+        stream="garage_side",
+        box=None,
+        allow_vlm_plate=False,
+        on_complete=lambda ms, hit: recorded.append((ms, hit)),
+    )
+    assert ident is not None
+    assert ident.plate == ""
+    assert ident.plate_confidence == 0.0
+    assert ident.commercial_brand == ""
+    assert len(recorded) == 1
+    assert recorded[0][1] is False
+    await client.aclose()

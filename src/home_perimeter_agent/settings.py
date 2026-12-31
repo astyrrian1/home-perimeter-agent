@@ -220,6 +220,7 @@ class CameraConfig(BaseModel):
     lpr_vlm_snapshot_url: str | None = None
     lpr_vlm_require_private_zones: bool = False
     vehicle_id_enabled: bool = False
+    vehicle_id_allow_vlm_plate: bool = True
     vehicle_id_require_zones: list[str] = Field(default_factory=list)
     vehicle_id_driveway_zones: list[str] = Field(default_factory=list)
     vehicle_id_scene_context: str = ""
