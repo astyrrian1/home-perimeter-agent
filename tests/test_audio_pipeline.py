@@ -597,3 +597,102 @@ async def test_granite_stt_fails_closed_when_busy_check_raises() -> None:
     assert res.reason == "deferred_doorbell_active"
     assert post_count == 0
     await client.aclose()
+
+
+async def test_stream_worker_batched_offset_buffer_and_stt_metrics() -> None:
+    from home_perimeter_agent.audio_sentinel.stt_client import TranscriptionResult
+    from home_perimeter_agent.main import AgentMetrics
+
+    class AlwaysSpeechVad:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def reset(self) -> None:
+            self.calls = 0
+
+        def speech_probability(self, pcm: bytes) -> float:
+            self.calls += 1
+            assert len(pcm) == SILERO_WINDOW_BYTES
+            return 0.95
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": "hello neighbor"})
+
+    stt_results: list[TranscriptionResult] = []
+    anomalies: list[AudioAnomalyEvent] = []
+    metrics = AgentMetrics()
+
+    def on_stt(res: TranscriptionResult) -> None:
+        stt_results.append(res)
+        metrics.record_stt_result(res)
+
+    async def on_anomaly(ev: AudioAnomalyEvent) -> None:
+        anomalies.append(ev)
+
+    vad = AlwaysSpeechVad()
+    stt = GraniteSttClient("http://127.0.0.1:13320", transport=httpx.MockTransport(handler))
+    worker = CameraAudioStreamWorker(
+        camera="backyard",
+        cam_cfg=CameraConfig(
+            display_name="Backyard",
+            audio=CameraAudioConfig(enabled=True, always_on=True),
+        ),
+        audio_cfg=AudioSentinelConfig(
+            min_speech_ms=64,
+            end_silence_ms=64,
+            max_clip_ms=500,
+            pre_roll_ms=0,
+        ),
+        vad_gate=vad,
+        stt_client=stt,
+        is_audio_enabled=lambda: True,
+        is_window_active=lambda: True,
+        on_anomaly=on_anomaly,
+        on_stt_result=on_stt,
+    )
+
+    # Feed unaligned + multi-frame chunks spanning > max_clip_ms
+    half = b"\x05\x00" * (SILERO_WINDOW_SAMPLES // 2)
+    quad = b"\x05\x00" * (SILERO_WINDOW_SAMPLES * 4)
+    await worker.process_pcm16_chunk(half)
+    assert vad.calls == 0
+    assert worker._frame_offset == 0
+    for _ in range(5):
+        await worker.process_pcm16_chunk(quad)
+    assert len(stt_results) >= 1
+    assert metrics.audio_stt_requests == len(stt_results)
+    assert metrics.audio_stt_latency_ms_last >= 0.0
+    # Deferred/empty STT results must not count as issued STT requests
+    metrics.record_stt_result(
+        TranscriptionResult(
+            accepted=False,
+            transcript="",
+            raw_text="",
+            words=(),
+            latency_ms=0.0,
+            reason="deferred_doorbell_active",
+        )
+    )
+    assert metrics.audio_stt_requests == len(stt_results)
+    prom = metrics.render_prometheus(state_connected=True, mqtt_connected=True)
+    assert "perimeter_audio_stt_requests_total" in prom
+    worker.reset_pipeline()
+    assert worker._frame_offset == 0
+    assert len(worker._frame_buf) == 0
+    await stt.aclose()
+
+
+def test_silero_vad_preallocated_input_and_reset() -> None:
+    if not ASSET_PATH.is_file():
+        pytest.skip("silero_vad_v5.onnx asset absent")
+    gate = SileroVadGate(model_path=ASSET_PATH)
+    frame = (np.sin(np.linspace(0, 8, SILERO_WINDOW_SAMPLES)) * 4000).astype("<i2").tobytes()
+    p1 = gate.speech_probability(frame)
+    p2 = gate.speech_probability(frame)
+    assert 0.0 <= p1 <= 1.0
+    assert 0.0 <= p2 <= 1.0
+    gate.reset()
+    assert float(np.abs(gate._context).max()) == 0.0
+    assert float(np.abs(gate._inp).max()) == 0.0
+    p1_again = gate.speech_probability(frame)
+    assert p1_again == pytest.approx(p1, abs=1e-6)

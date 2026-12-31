@@ -23,6 +23,16 @@ from ..settings import LprVlmConfig
 LOGGER = logging.getLogger(__name__)
 
 DoorbellBusyFn = Callable[[], Awaitable[bool]]
+RetryCallback = Callable[[], None]
+CompleteCallback = Callable[[float, bool], None]
+
+_RETRYABLE_VLM_ERRORS = (
+    httpx.ReadTimeout,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.ConnectError,
+    httpx.ReadError,
+)
 
 
 @dataclass(frozen=True)
@@ -197,6 +207,11 @@ class LprVlmClient:
         self._semaphore = asyncio.Semaphore(1)
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_seconds),
+            limits=httpx.Limits(
+                max_connections=4,
+                max_keepalive_connections=2,
+                keepalive_expiry=60.0,
+            ),
             transport=transport,
         )
 
@@ -344,6 +359,9 @@ class LprVlmClient:
         snapshot_url: str | None = None,
         detect_width: int = 0,
         detect_height: int = 0,
+        stop_event: asyncio.Event | None = None,
+        on_retry: RetryCallback | None = None,
+        on_complete: CompleteCallback | None = None,
     ) -> LprVlmResult | None:
         if not self._cfg.enabled:
             return None
@@ -412,8 +430,61 @@ class LprVlmClient:
                 ],
             }
             vlm_url = f"{self._cfg.base_url.rstrip('/')}/v1/chat/completions"
-            vlm_resp = await self._client.post(vlm_url, json=payload)
-            vlm_resp.raise_for_status()
+            max_attempts = max(0, self._cfg.max_retries) + 1
+            vlm_resp: httpx.Response | None = None
+            for attempt in range(max_attempts):
+                if stop_event is not None and stop_event.is_set():
+                    LOGGER.debug("[lpr-vlm:%s] aborted (service stopping)", camera)
+                    return None
+                try:
+                    vlm_resp = await self._client.post(vlm_url, json=payload)
+                    vlm_resp.raise_for_status()
+                    break
+                except _RETRYABLE_VLM_ERRORS as exc:
+                    if attempt + 1 >= max_attempts:
+                        raise
+                    if stop_event is not None and stop_event.is_set():
+                        LOGGER.debug("[lpr-vlm:%s] retry aborted (service stopping)", camera)
+                        return None
+                    backoff = self._cfg.retry_backoff_seconds
+                    if backoff > 0.0:
+                        if stop_event is not None:
+                            try:
+                                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+                            except TimeoutError:
+                                pass
+                            else:
+                                LOGGER.debug(
+                                    "[lpr-vlm:%s] retry aborted (service stopping)", camera
+                                )
+                                return None
+                        else:
+                            await asyncio.sleep(backoff)
+                    if self._doorbell_busy is not None:
+                        try:
+                            if await self._doorbell_busy():
+                                LOGGER.debug(
+                                    "[lpr-vlm:%s] retry skipped (doorbell duplex active)",
+                                    camera,
+                                )
+                                return None
+                        except Exception:
+                            LOGGER.debug(
+                                "[lpr-vlm:%s] doorbell check failed before retry; skipping",
+                                camera,
+                                exc_info=True,
+                            )
+                            return None
+                    if on_retry is not None:
+                        on_retry()
+                    LOGGER.info(
+                        "[lpr-vlm:%s] retrying after transient %s (attempt %d/%d)",
+                        camera,
+                        type(exc).__name__,
+                        attempt + 2,
+                        max_attempts,
+                    )
+            assert vlm_resp is not None
             body = vlm_resp.json()
             latency_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -430,6 +501,8 @@ class LprVlmClient:
             min_confidence=self._cfg.min_vlm_confidence,
         )
         if parsed is None:
+            if on_complete is not None:
+                on_complete(latency_ms, False)
             LOGGER.info(
                 "[lpr-vlm:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=False)",
                 camera,
@@ -441,6 +514,8 @@ class LprVlmClient:
             return None
 
         plate, confidence = parsed
+        if on_complete is not None:
+            on_complete(latency_ms, True)
         LOGGER.info(
             "[lpr-vlm:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=True, confidence=%.2f)",
             camera,

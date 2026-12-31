@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 from ..settings import AudioSentinelConfig, CameraConfig
 from ..triage.policy import AudioAnomalyEvent
 from .dsp import ButterworthHighPass2
-from .stt_client import GraniteSttClient
+from .stt_client import GraniteSttClient, TranscriptionResult
 from .vad import (
     SILERO_SAMPLE_RATE,
     SILERO_WINDOW_BYTES,
@@ -24,6 +25,12 @@ LOGGER = logging.getLogger(__name__)
 
 AnomalyCallback = Callable[[AudioAnomalyEvent], Awaitable[None]]
 ActiveWindowFn = Callable[[], bool]
+SttResultCallback = Callable[[TranscriptionResult], None]
+
+# Batch ~128 ms (4 x 32 ms Silero frames) per reader->loop wakeup to cut epoll overhead.
+_DEFAULT_MIN_ENQUEUE_BYTES = SILERO_WINDOW_BYTES * 4
+_COMPACT_THRESHOLD_BYTES = SILERO_WINDOW_BYTES * 16
+_WINDOW_POLL_INTERVAL_SECONDS = 0.25
 
 
 class CameraAudioStreamWorker:
@@ -40,7 +47,9 @@ class CameraAudioStreamWorker:
         is_audio_enabled: ActiveWindowFn,
         is_window_active: ActiveWindowFn,
         on_anomaly: AnomalyCallback,
+        on_stt_result: SttResultCallback | None = None,
         queue_maxsize: int = 64,
+        min_enqueue_bytes: int = _DEFAULT_MIN_ENQUEUE_BYTES,
     ) -> None:
         self.camera = camera
         self.cam_cfg = cam_cfg
@@ -50,7 +59,9 @@ class CameraAudioStreamWorker:
         self._is_audio_enabled = is_audio_enabled
         self._is_window_active = is_window_active
         self._on_anomaly = on_anomaly
+        self._on_stt_result = on_stt_result
         self._queue_maxsize = queue_maxsize
+        self._min_enqueue_bytes = max(SILERO_WINDOW_BYTES, int(min_enqueue_bytes))
         self._hpf = ButterworthHighPass2(
             cutoff_hz=audio_cfg.hpf_cutoff_hz,
             sample_rate_hz=SILERO_SAMPLE_RATE,
@@ -63,6 +74,7 @@ class CameraAudioStreamWorker:
             pre_roll_ms=audio_cfg.pre_roll_ms,
         )
         self._frame_buf = bytearray()
+        self._frame_offset = 0
         self.segments_emitted = 0
         self.anomalies_emitted = 0
         self.stream_errors = 0
@@ -79,6 +91,7 @@ class CameraAudioStreamWorker:
         self._vad.reset()
         self._segmenter.reset()
         self._frame_buf.clear()
+        self._frame_offset = 0
 
     def _enqueue_frame(self, queue: asyncio.Queue[bytes | None], item: bytes | None) -> None:
         try:
@@ -101,21 +114,37 @@ class CameraAudioStreamWorker:
             return
 
         filtered = self._hpf.process_pcm16(pcm16_16k)
-        self._frame_buf.extend(filtered)
+        buf = self._frame_buf
+        buf.extend(filtered)
+        offset = self._frame_offset
+        buf_len = len(buf)
 
-        while len(self._frame_buf) >= SILERO_WINDOW_BYTES:
-            frame = bytes(self._frame_buf[:SILERO_WINDOW_BYTES])
-            del self._frame_buf[:SILERO_WINDOW_BYTES]
+        while (buf_len - offset) >= SILERO_WINDOW_BYTES:
+            end = offset + SILERO_WINDOW_BYTES
+            frame = bytes(buf[offset:end])
+            offset = end
             prob = self._vad.speech_probability(frame)
             segment = self._segmenter.feed(frame, prob)
             if segment is not None:
+                self._frame_offset = offset
                 await self._handle_segment(segment)
+
+        if offset >= buf_len:
+            buf.clear()
+            self._frame_offset = 0
+        elif offset >= _COMPACT_THRESHOLD_BYTES:
+            del buf[:offset]
+            self._frame_offset = 0
+        else:
+            self._frame_offset = offset
 
     async def _handle_segment(self, segment: SpeechSegment) -> None:
         if not self.active_window_open():
             return
         self.segments_emitted += 1
         result = await self._stt.transcribe_and_gate(segment.pcm16_16k)
+        if self._on_stt_result is not None:
+            self._on_stt_result(result)
         if not result.accepted:
             LOGGER.debug(
                 "[audio:%s] dropped segment (%dms, reason=%s, word_count=%d, char_len=%d)",
@@ -224,16 +253,28 @@ class CameraAudioStreamWorker:
                 raise RuntimeError("RTSP stream has no audio track")
             stream = container.streams.audio[0]
             resampler = av.AudioResampler(format="s16", layout="mono", rate=SILERO_SAMPLE_RATE)
+            pending = bytearray()
+            min_enqueue = self._min_enqueue_bytes
+            next_window_check = time.monotonic() + _WINDOW_POLL_INTERVAL_SECONDS
 
             for packet in container.demux(stream):
-                if session_stop.is_set() or not self.active_window_open():
+                if session_stop.is_set():
                     break
+                now = time.monotonic()
+                if now >= next_window_check:
+                    if not self.active_window_open():
+                        break
+                    next_window_check = now + _WINDOW_POLL_INTERVAL_SECONDS
                 for frame in packet.decode():
                     for resampled in resampler.resample(frame):
                         pcm = resampled.to_ndarray().tobytes()
                         if pcm:
-                            with contextlib.suppress(RuntimeError):
-                                loop.call_soon_threadsafe(self._enqueue_frame, queue, pcm)
+                            pending.extend(pcm)
+                            if len(pending) >= min_enqueue:
+                                chunk = bytes(pending)
+                                pending.clear()
+                                with contextlib.suppress(RuntimeError):
+                                    loop.call_soon_threadsafe(self._enqueue_frame, queue, chunk)
         except Exception as exc:
             self.stream_errors += 1
             LOGGER.warning("[audio:%s] RTSP reader exited: %s", self.camera, exc)

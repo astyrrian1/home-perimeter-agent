@@ -125,6 +125,11 @@ class GraniteSttClient:
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
                 timeout=self._timeout,
+                limits=httpx.Limits(
+                    max_connections=2,
+                    max_keepalive_connections=2,
+                    keepalive_expiry=60.0,
+                ),
                 transport=self._transport,
             )
         return self._client

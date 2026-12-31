@@ -63,6 +63,7 @@ SILERO_WINDOW_SAMPLES = 512  # 32 ms @ 16 kHz
 SILERO_WINDOW_BYTES = SILERO_WINDOW_SAMPLES * 2
 SILERO_CONTEXT_SAMPLES = 64
 SILERO_FRAME_MS = 32
+_INT16_SCALE = np.float32(1.0 / 32768.0)
 
 DEFAULT_SILERO_MODEL_PATH = Path(__file__).resolve().parents[3] / "assets" / "silero_vad_v5.onnx"
 CONTAINER_SILERO_MODEL_PATH = Path("/app/assets/silero_vad_v5.onnx")
@@ -107,12 +108,14 @@ class SileroVadGate:
         self._sr = np.array(SILERO_SAMPLE_RATE, dtype=np.int64)
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, SILERO_CONTEXT_SAMPLES), dtype=np.float32)
+        self._inp = np.zeros((1, SILERO_CONTEXT_SAMPLES + SILERO_WINDOW_SAMPLES), dtype=np.float32)
         self._pending = np.empty(0, dtype=np.float32)
         self._last_prob = 0.0
 
     def reset(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
-        self._context = np.zeros((1, SILERO_CONTEXT_SAMPLES), dtype=np.float32)
+        self._context.fill(0.0)
+        self._inp.fill(0.0)
         self._pending = np.empty(0, dtype=np.float32)
         self._last_prob = 0.0
 
@@ -120,24 +123,29 @@ class SileroVadGate:
         even = len(pcm16_16k) - (len(pcm16_16k) % 2)
         if even <= 0:
             return self._last_prob
-        samples = np.frombuffer(pcm16_16k[:even], dtype="<i2").astype(np.float32) / 32768.0
+        samples = np.frombuffer(pcm16_16k[:even], dtype="<i2").astype(np.float32)
+        samples *= _INT16_SCALE
         buf = np.concatenate([self._pending, samples]) if self._pending.size > 0 else samples
 
         peak_prob: float | None = None
         offset = 0
-        while offset + SILERO_WINDOW_SAMPLES <= buf.size:
-            window = buf[offset : offset + SILERO_WINDOW_SAMPLES].reshape(1, SILERO_WINDOW_SAMPLES)
-            inp = np.concatenate([self._context, window], axis=1)
+        inp = self._inp
+        ctx_n = SILERO_CONTEXT_SAMPLES
+        win_n = SILERO_WINDOW_SAMPLES
+        while offset + win_n <= buf.size:
+            window = buf[offset : offset + win_n]
+            inp[0, :ctx_n] = self._context[0]
+            inp[0, ctx_n:] = window
             out, next_state = self._session.run(
                 None,
                 {"input": inp, "state": self._state, "sr": self._sr},
             )
             self._state = next_state
-            self._context = window[:, -SILERO_CONTEXT_SAMPLES:]
+            self._context[0, :] = window[-ctx_n:]
             prob = float(out.squeeze())
             self._last_prob = prob
             peak_prob = prob if peak_prob is None else max(peak_prob, prob)
-            offset += SILERO_WINDOW_SAMPLES
+            offset += win_n
 
         self._pending = buf[offset:].copy() if offset < buf.size else np.empty(0, dtype=np.float32)
         return self._last_prob if peak_prob is None else peak_prob

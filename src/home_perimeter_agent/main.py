@@ -33,7 +33,7 @@ from .adapters import (
 )
 from .audio_sentinel.mqtt_publisher import AudioMqttPublisher
 from .audio_sentinel.stream_worker import CameraAudioStreamWorker
-from .audio_sentinel.stt_client import GraniteSttClient
+from .audio_sentinel.stt_client import GraniteSttClient, TranscriptionResult
 from .audio_sentinel.vad import try_create_silero_vad_gate
 from .ha_client import HomeAssistantClient
 from .settings import (
@@ -146,10 +146,32 @@ class AgentMetrics:
     reviews_received: int = 0
     events_received: int = 0
     audio_anomalies: int = 0
+    audio_stt_requests: int = 0
+    audio_stt_latency_ms_sum: float = 0.0
+    audio_stt_latency_ms_last: float = 0.0
+    lpr_vlm_requests: int = 0
+    lpr_vlm_retries: int = 0
     lpr_vlm_rescued: int = 0
+    lpr_vlm_latency_ms_sum: float = 0.0
+    lpr_vlm_latency_ms_last: float = 0.0
     actions_executed: int = 0
     actions_suppressed: int = 0
     errors: int = 0
+
+    def record_lpr_retry(self) -> None:
+        self.lpr_vlm_retries += 1
+
+    def record_lpr_complete(self, latency_ms: float, _plate_present: bool) -> None:
+        self.lpr_vlm_requests += 1
+        self.lpr_vlm_latency_ms_sum += latency_ms
+        self.lpr_vlm_latency_ms_last = latency_ms
+
+    def record_stt_result(self, result: TranscriptionResult) -> None:
+        if result.reason == "deferred_doorbell_active" or result.reason == "empty_audio":
+            return
+        self.audio_stt_requests += 1
+        self.audio_stt_latency_ms_sum += result.latency_ms
+        self.audio_stt_latency_ms_last = result.latency_ms
 
     def render_prometheus(self, *, state_connected: bool, mqtt_connected: bool) -> str:
         lines = [
@@ -171,9 +193,30 @@ class AgentMetrics:
             "# HELP perimeter_audio_anomalies_total Total verified audio anomaly alerts.",
             "# TYPE perimeter_audio_anomalies_total counter",
             f"perimeter_audio_anomalies_total {self.audio_anomalies}",
+            "# HELP perimeter_audio_stt_requests_total Total STT transcription requests issued.",
+            "# TYPE perimeter_audio_stt_requests_total counter",
+            f"perimeter_audio_stt_requests_total {self.audio_stt_requests}",
+            "# HELP perimeter_audio_stt_latency_ms_sum Cumulative STT latency in milliseconds.",
+            "# TYPE perimeter_audio_stt_latency_ms_sum counter",
+            f"perimeter_audio_stt_latency_ms_sum {self.audio_stt_latency_ms_sum:.1f}",
+            "# HELP perimeter_audio_stt_latency_ms_last Most recent STT request latency in milliseconds.",
+            "# TYPE perimeter_audio_stt_latency_ms_last gauge",
+            f"perimeter_audio_stt_latency_ms_last {self.audio_stt_latency_ms_last:.1f}",
+            "# HELP perimeter_lpr_vlm_requests_total Total VLM license plate requests completed.",
+            "# TYPE perimeter_lpr_vlm_requests_total counter",
+            f"perimeter_lpr_vlm_requests_total {self.lpr_vlm_requests}",
+            "# HELP perimeter_lpr_vlm_retries_total Total transient VLM license plate retries issued.",
+            "# TYPE perimeter_lpr_vlm_retries_total counter",
+            f"perimeter_lpr_vlm_retries_total {self.lpr_vlm_retries}",
             "# HELP perimeter_lpr_vlm_rescued_total Total license plates rescued via VLM second-pass.",
             "# TYPE perimeter_lpr_vlm_rescued_total counter",
             f"perimeter_lpr_vlm_rescued_total {self.lpr_vlm_rescued}",
+            "# HELP perimeter_lpr_vlm_latency_ms_sum Cumulative VLM LPR latency in milliseconds.",
+            "# TYPE perimeter_lpr_vlm_latency_ms_sum counter",
+            f"perimeter_lpr_vlm_latency_ms_sum {self.lpr_vlm_latency_ms_sum:.1f}",
+            "# HELP perimeter_lpr_vlm_latency_ms_last Most recent VLM LPR latency in milliseconds.",
+            "# TYPE perimeter_lpr_vlm_latency_ms_last gauge",
+            f"perimeter_lpr_vlm_latency_ms_last {self.lpr_vlm_latency_ms_last:.1f}",
             "# HELP perimeter_actions_executed_total Total policy actions executed.",
             "# TYPE perimeter_actions_executed_total counter",
             f"perimeter_actions_executed_total {self.actions_executed}",
@@ -479,6 +522,7 @@ class PerimeterSupervisor:
                 is_audio_enabled=self.is_audio_enabled,
                 is_window_active=lambda: self.snapshot().is_secure_or_quiet,
                 on_anomaly=self._on_audio_anomaly,
+                on_stt_result=self.metrics.record_stt_result,
             )
             self.audio_workers.append(worker)
             self._tasks.append(asyncio.create_task(worker.run(self._stop_event)))
@@ -613,6 +657,9 @@ class PerimeterSupervisor:
                 box=event.box,
                 detect_width=cam.detect_width,
                 detect_height=cam.detect_height,
+                stop_event=self._stop_event,
+                on_retry=self.metrics.record_lpr_retry,
+                on_complete=self.metrics.record_lpr_complete,
             )
         except Exception:
             self.metrics.errors += 1

@@ -596,3 +596,214 @@ async def test_supervisor_filters_new_tiny_and_outside_private_zone_cars() -> No
     await sup.voice_client.aclose()
     await sup.stt_client.aclose()
     await sup.ha_client.aclose()
+
+
+async def test_lpr_vlm_retries_transient_read_timeout_and_succeeds() -> None:
+    snap_jpg = _make_jpeg(640, 360)
+    vlm_attempts = 0
+    retries = 0
+    completions: list[tuple[float, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vlm_attempts
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        vlm_attempts += 1
+        if vlm_attempts == 1:
+            raise httpx.ReadTimeout("simulated transient stall")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"plate": "RTR4821", "confidence": 0.91}'}}]
+            },
+        )
+
+    cfg = LprVlmConfig(
+        enabled=True,
+        snapshot_source="go2rtc",
+        go2rtc_base_url="http://192.0.2.20:1984",
+        max_retries=1,
+        retry_backoff_seconds=0.01,
+    )
+    client = LprVlmClient(cfg, transport=httpx.MockTransport(handler))
+    res = await client.read_plate(
+        camera="street_ptz",
+        event_id="evt-retry-ok",
+        stream="street_ptz",
+        box=(0.1, 0.2, 0.9, 0.8),
+        on_retry=lambda: None,
+        on_complete=lambda ms, found: completions.append((ms, found)),
+    )
+    assert res is not None
+    assert res.plate == "RTR4821"
+    assert vlm_attempts == 2
+    assert len(completions) == 1
+    assert completions[0][1] is True
+
+    # Verify on_retry callback fires once
+    vlm_attempts = 0
+
+    def _inc_retry() -> None:
+        nonlocal retries
+        retries += 1
+
+    res2 = await client.read_plate(
+        camera="street_ptz",
+        event_id="evt-retry-ok-2",
+        stream="street_ptz",
+        box=(0.1, 0.2, 0.9, 0.8),
+        on_retry=_inc_retry,
+    )
+    assert res2 is not None
+    assert retries == 1
+    await client.aclose()
+
+
+async def test_lpr_vlm_aborts_retry_when_doorbell_busy_or_stopping() -> None:
+    snap_jpg = _make_jpeg(640, 360)
+    busy = False
+    vlm_attempts = 0
+    retries = 0
+
+    async def busy_check() -> bool:
+        return busy
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal busy, vlm_attempts
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        vlm_attempts += 1
+        busy = True  # doorbell becomes active during first attempt
+        raise httpx.ReadTimeout("timed out")
+
+    def _inc_retry() -> None:
+        nonlocal retries
+        retries += 1
+
+    cfg = LprVlmConfig(
+        enabled=True,
+        snapshot_source="go2rtc",
+        go2rtc_base_url="http://192.0.2.20:1984",
+        max_retries=2,
+        retry_backoff_seconds=0.01,
+    )
+    client = LprVlmClient(
+        cfg,
+        doorbell_busy_check=busy_check,
+        transport=httpx.MockTransport(handler),
+    )
+    res = await client.read_plate(
+        camera="street_ptz",
+        event_id="evt-retry-busy",
+        stream="street_ptz",
+        box=None,
+        on_retry=_inc_retry,
+    )
+    assert res is None
+    assert vlm_attempts == 1
+    assert retries == 0
+
+    # Stop event set before backoff completes aborts retry immediately
+    busy = False
+    vlm_attempts = 0
+    stop_event = asyncio.Event()
+
+    def stop_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vlm_attempts
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        vlm_attempts += 1
+        stop_event.set()
+        raise httpx.ConnectError("transient reset")
+
+    stop_client = LprVlmClient(cfg, transport=httpx.MockTransport(stop_handler))
+    res_stop = await stop_client.read_plate(
+        camera="street_ptz",
+        event_id="evt-retry-stop",
+        stream="street_ptz",
+        box=None,
+        stop_event=stop_event,
+        on_retry=_inc_retry,
+    )
+    assert res_stop is None
+    assert vlm_attempts == 1
+    assert retries == 0
+    await client.aclose()
+    await stop_client.aclose()
+
+
+async def test_supervisor_lpr_retry_exhausted_and_disabled_no_side_effects() -> None:
+    snap_jpg = _make_jpeg(640, 360)
+    base_cfg = load_perimeter_config(EXAMPLE_CONFIG)
+    cam = base_cfg.cameras["street_ptz"].model_copy(update={"lpr_vlm_stream": "street_ptz"})
+    cfg = base_cfg.model_copy(
+        update={
+            "lpr_vlm": LprVlmConfig(
+                enabled=True,
+                snapshot_source="go2rtc",
+                go2rtc_base_url="http://192.0.2.20:1984",
+                max_retries=1,
+                retry_backoff_seconds=0.01,
+                cooldown_seconds=0.0,
+            ),
+            "cameras": {**base_cfg.cameras, "street_ptz": cam},
+        }
+    )
+    vlm_calls = 0
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal vlm_calls
+        if request.url.path == "/api/frame.jpeg":
+            return httpx.Response(200, content=snap_jpg)
+        vlm_calls += 1
+        raise httpx.ReadTimeout("persistent timeout")
+
+    app = create_app(settings=Settings(_env_file=None), config=cfg)  # type: ignore[call-arg]
+    sup: PerimeterSupervisor = app.state.supervisor
+    sup.lpr_vlm_client = LprVlmClient(cfg.lpr_vlm, transport=httpx.MockTransport(fail_handler))
+    await sup._run_lpr_vlm_second_pass(
+        PersonEvent(event_id="evt-exhaust", camera="street_ptz", event_type="update", label="car"),
+        cam,
+    )
+    assert vlm_calls == 2
+    assert sup.metrics.lpr_vlm_retries == 1
+    assert sup.metrics.errors == 1
+    prom = sup.metrics.render_prometheus(state_connected=True, mqtt_connected=True)
+    assert "perimeter_lpr_vlm_retries_total 1" in prom
+    assert "perimeter_lpr_vlm_requests_total 0" in prom
+    await sup.lpr_vlm_client.aclose()
+    await sup.voice_client.aclose()
+    await sup.stt_client.aclose()
+    await sup.ha_client.aclose()
+
+    # Disabled LPR config triggers zero requests and zero metric mutations
+    dis_cfg = base_cfg.model_copy(
+        update={
+            "lpr_vlm": LprVlmConfig(enabled=False, go2rtc_base_url="http://192.0.2.20:1984"),
+            "cameras": {**base_cfg.cameras, "street_ptz": cam},
+        }
+    )
+    dis_calls = 0
+
+    def dis_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal dis_calls
+        dis_calls += 1
+        return httpx.Response(500)
+
+    dis_app = create_app(settings=Settings(_env_file=None), config=dis_cfg)  # type: ignore[call-arg]
+    dis_sup: PerimeterSupervisor = dis_app.state.supervisor
+    dis_sup.lpr_vlm_client = LprVlmClient(
+        dis_cfg.lpr_vlm, transport=httpx.MockTransport(dis_handler)
+    )
+    await dis_sup._on_person_event(
+        PersonEvent(event_id="evt-dis", camera="street_ptz", event_type="update", label="car")
+    )
+    await asyncio.sleep(0.02)
+    assert dis_calls == 0
+    assert dis_sup.metrics.lpr_vlm_retries == 0
+    assert dis_sup.metrics.lpr_vlm_requests == 0
+    assert dis_sup.metrics.errors == 0
+    await dis_sup.lpr_vlm_client.aclose()
+    await dis_sup.voice_client.aclose()
+    await dis_sup.stt_client.aclose()
+    await dis_sup.ha_client.aclose()

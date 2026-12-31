@@ -140,6 +140,8 @@ class LprVlmConfig(BaseModel):
     base_url: str = "http://127.0.0.1:13324"
     model_id: str = "Qwen/Qwen3.5-4B"
     timeout_seconds: float = Field(default=12.0, gt=0.0)
+    max_retries: int = Field(default=1, ge=0, le=5)
+    retry_backoff_seconds: float = Field(default=0.25, ge=0.0, le=5.0)
     go2rtc_base_url: str = ""
     min_frigate_score: float = Field(default=0.85, ge=0.0, le=1.0)
     min_vlm_confidence: float = Field(default=0.70, ge=0.0, le=1.0)
