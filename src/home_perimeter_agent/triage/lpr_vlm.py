@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -25,6 +26,18 @@ LOGGER = logging.getLogger(__name__)
 DoorbellBusyFn = Callable[[], Awaitable[bool]]
 RetryCallback = Callable[[], None]
 CompleteCallback = Callable[[float, bool], None]
+InspectionCallback = Callable[["LprInspection"], None]
+
+
+@dataclass(frozen=True)
+class LprInspection:
+    camera: str
+    event_id: str
+    source: str
+    latency_ms: float
+    crop_size: tuple[int, int]
+    plate_present: bool
+    confidence: float | None = None
 
 _RETRYABLE_VLM_ERRORS = (
     httpx.ReadTimeout,
@@ -69,6 +82,8 @@ def _encode_mjpeg_crop(
         stream.width = out_w
         stream.height = out_h
         stream.pix_fmt = "yuvj420p"
+        stream.codec_context.qmin = 2
+        stream.codec_context.qmax = 2
         for pkt in stream.encode(vf):
             out.mux(pkt)
         for pkt in stream.encode():
@@ -157,14 +172,23 @@ def parse_vlm_plate_response(
     min_confidence: float,
 ) -> tuple[str, float] | None:
     """Parse strict JSON plate response and enforce regex + confidence thresholds."""
-    cleaned = content.strip()
+    cleaned = re.sub(r"<think>.*?</think>", " ", content or "", flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<think>.*$", " ", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = cleaned.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    parsed: Any = None
     try:
         parsed = json.loads(cleaned)
     except (json.JSONDecodeError, TypeError):
-        return None
+        match = re.search(r"\{.*?\}", cleaned, flags=re.DOTALL)
+        if match is None:
+            return None
+        try:
+            parsed = json.loads(match.group(0))
+        except (json.JSONDecodeError, TypeError):
+            return None
     if not isinstance(parsed, dict):
         return None
 
@@ -176,11 +200,13 @@ def parse_vlm_plate_response(
         return None
 
     raw_conf = parsed.get("confidence", 0.0)
+    if isinstance(raw_conf, bool):
+        return None
     try:
         confidence = float(raw_conf)
     except (TypeError, ValueError):
         return None
-    if confidence < min_confidence:
+    if not math.isfinite(confidence) or confidence < min_confidence:
         return None
     return normalized, confidence
 
@@ -283,6 +309,7 @@ class LprVlmClient:
         box: tuple[float, float, float, float] | None,
         detect_width: int,
         detect_height: int,
+        label: str = "car",
     ) -> tuple[bytes, tuple[int, int], str] | None:
         if self._cfg.snapshot_source == "direct_url":
             direct_url = self._resolve_direct_snapshot_url(
@@ -337,10 +364,15 @@ class LprVlmClient:
                     headers={"Authorization": f"Bearer {self._ha_token}"},
                 )
                 if resp.status_code == 200 and resp.content:
+                    band_ratio = (
+                        0.0
+                        if label.strip().lower() == "license_plate"
+                        else self._cfg.bumper_band_start_ratio
+                    )
                     cropped_jpg, crop_size = await asyncio.to_thread(
                         crop_car_snapshot_for_lpr,
                         resp.content,
-                        bumper_band_start_ratio=self._cfg.bumper_band_start_ratio,
+                        bumper_band_start_ratio=band_ratio,
                         max_width=self._cfg.crop_max_width,
                         max_height=self._cfg.crop_max_height,
                     )
@@ -381,12 +413,14 @@ class LprVlmClient:
         event_id: str,
         stream: str,
         box: tuple[float, float, float, float] | None,
+        label: str = "car",
         snapshot_url: str | None = None,
         detect_width: int = 0,
         detect_height: int = 0,
         stop_event: asyncio.Event | None = None,
         on_retry: RetryCallback | None = None,
         on_complete: CompleteCallback | None = None,
+        on_inspection: InspectionCallback | None = None,
     ) -> LprVlmResult | None:
         if not self._cfg.enabled:
             return None
@@ -407,6 +441,20 @@ class LprVlmClient:
             return None
         if await self._check_doorbell_busy(camera, fresh=False, phase="pre-lock"):
             return None
+        t0 = time.perf_counter()
+        fetched = await self._fetch_cropped_image(
+            camera=camera,
+            event_id=event_id,
+            stream=stream,
+            snapshot_url=snapshot_url,
+            box=box,
+            detect_width=detect_width,
+            detect_height=detect_height,
+            label=label,
+        )
+        if fetched is None:
+            return None
+        cropped_jpg, crop_size, source = fetched
 
         async with self._semaphore:
             if stop_event is not None and stop_event.is_set():
@@ -414,24 +462,11 @@ class LprVlmClient:
                 return None
             if await self._check_doorbell_busy(camera, fresh=True, phase="post-lock"):
                 return None
-            t0 = time.perf_counter()
-            fetched = await self._fetch_cropped_image(
-                camera=camera,
-                event_id=event_id,
-                stream=stream,
-                snapshot_url=snapshot_url,
-                box=box,
-                detect_width=detect_width,
-                detect_height=detect_height,
-            )
-            if fetched is None:
-                return None
-            cropped_jpg, crop_size, source = fetched
             b64 = base64.b64encode(cropped_jpg).decode("ascii")
             payload = {
                 "model": self._cfg.model_id,
                 "temperature": 0.0,
-                "max_tokens": 32,
+                "max_tokens": 64,
                 "reasoning_effort": "none",
                 "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
@@ -514,6 +549,18 @@ class LprVlmClient:
         if parsed is None:
             if on_complete is not None:
                 on_complete(latency_ms, False)
+            if on_inspection is not None:
+                on_inspection(
+                    LprInspection(
+                        camera=camera,
+                        event_id=event_id,
+                        source=source,
+                        latency_ms=latency_ms,
+                        crop_size=crop_size,
+                        plate_present=False,
+                        confidence=None,
+                    )
+                )
             LOGGER.info(
                 "[lpr-vlm:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=False)",
                 camera,
@@ -527,6 +574,18 @@ class LprVlmClient:
         plate, confidence = parsed
         if on_complete is not None:
             on_complete(latency_ms, True)
+        if on_inspection is not None:
+            on_inspection(
+                LprInspection(
+                    camera=camera,
+                    event_id=event_id,
+                    source=source,
+                    latency_ms=latency_ms,
+                    crop_size=crop_size,
+                    plate_present=True,
+                    confidence=confidence,
+                )
+            )
         LOGGER.info(
             "[lpr-vlm:%s] completed (source=%s, latency_ms=%.1f, crop=%dx%d, plate_present=True, confidence=%.2f)",
             camera,
@@ -558,11 +617,13 @@ class LprMqttPublisher:
         mqtt_prefix: str = "perimeter/lpr",
         discovery_prefix: str = "homeassistant",
         model_id: str = "OpenAI-compatible VLM",
+        availability_topic: str = "perimeter/status",
     ) -> None:
         self._publish = publish_fn
         self._mqtt_prefix = mqtt_prefix.strip().rstrip("/")
         self._discovery_prefix = discovery_prefix.strip().rstrip("/")
         self._model_id = model_id.strip() or "OpenAI-compatible VLM"
+        self._availability_topic = availability_topic.strip()
 
     def state_topic(self, camera: str) -> str:
         return f"{self._mqtt_prefix}/{camera}"
@@ -573,7 +634,7 @@ class LprMqttPublisher:
     def publish_discovery(self, camera: str, display_name: str) -> None:
         if not self._discovery_prefix:
             return
-        payload = {
+        payload: dict[str, Any] = {
             "name": f"{display_name} VLM License Plate",
             "unique_id": f"home_perimeter_agent_{camera}_vlm_lpr",
             "state_topic": self.state_topic(camera),
@@ -581,12 +642,16 @@ class LprMqttPublisher:
             "json_attributes_topic": self.state_topic(camera),
             "icon": "mdi:car-info",
             "device": {
-                "identifiers": [f"home_perimeter_agent_{camera}"],
+                "identifiers": [f"home_perimeter_agent_lpr_{camera}"],
                 "name": f"Perimeter LPR ({display_name})",
                 "manufacturer": "home-perimeter-agent",
                 "model": f"Cropped Snapshot + {self._model_id}",
             },
         }
+        if self._availability_topic:
+            payload["availability_topic"] = self._availability_topic
+            payload["payload_available"] = "online"
+            payload["payload_not_available"] = "offline"
         self._publish(self.discovery_topic(camera), json.dumps(payload), retain=True, qos=1)
         LOGGER.debug("Published LPR MQTT Discovery for camera=%s", camera)
 

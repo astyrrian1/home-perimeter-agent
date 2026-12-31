@@ -50,6 +50,7 @@ class CameraAudioStreamWorker:
         on_stt_result: SttResultCallback | None = None,
         queue_maxsize: int = 64,
         min_enqueue_bytes: int = _DEFAULT_MIN_ENQUEUE_BYTES,
+        stt_reject_cooldown_seconds: float = 2.0,
     ) -> None:
         self.camera = camera
         self.cam_cfg = cam_cfg
@@ -75,6 +76,10 @@ class CameraAudioStreamWorker:
         )
         self._frame_buf = bytearray()
         self._frame_offset = 0
+        self._window_open_event = threading.Event()
+        self._stt_task: asyncio.Task[None] | None = None
+        self._stt_reject_cooldown_seconds = max(0.0, float(stt_reject_cooldown_seconds))
+        self._stt_reject_cooldown_until: float = 0.0
         self.connected: bool = False
         self.frames_received: int = 0
         self.segments_emitted = 0
@@ -85,8 +90,33 @@ class CameraAudioStreamWorker:
     def active_window_open(self) -> bool:
         """Check opt-in toggle first; always_on never bypasses an OFF/unhydrated toggle."""
         if not self._is_audio_enabled():
+            self._window_open_event.clear()
             return False
-        return bool(self.cam_cfg.audio.always_on or self._is_window_active())
+        is_open = bool(self.cam_cfg.audio.always_on or self._is_window_active())
+        if is_open:
+            self._window_open_event.set()
+        else:
+            self._window_open_event.clear()
+        return is_open
+
+    def _on_stt_task_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            self.stream_errors += 1
+            LOGGER.warning(
+                "[audio:%s] background STT task failed: %s",
+                self.camera,
+                exc,
+                exc_info=exc,
+            )
+
+    async def drain_stt(self) -> None:
+        """Await any in-flight background STT task."""
+        task = self._stt_task
+        if task is not None and not task.done():
+            await task
 
     def reset_pipeline(self) -> None:
         self._hpf.reset()
@@ -108,7 +138,7 @@ class CameraAudioStreamWorker:
                 return
             self.dropped_frames += 1
 
-    async def process_pcm16_chunk(self, pcm16_16k: bytes) -> None:
+    async def process_pcm16_chunk(self, pcm16_16k: bytes, *, await_stt: bool = True) -> None:
         """Process decoded 16 kHz mono PCM16 bytes through HPF, VAD, and segmenter."""
         if not self.active_window_open():
             if self._frame_buf:
@@ -129,7 +159,17 @@ class CameraAudioStreamWorker:
             segment = self._segmenter.feed(frame, prob)
             if segment is not None:
                 self._frame_offset = offset
-                await self._handle_segment(segment)
+                if await_stt:
+                    await self._handle_segment(segment)
+                elif self._stt_task is not None and not self._stt_task.done():
+                    LOGGER.debug("[audio:%s] skipping overlapping segment (STT busy)", self.camera)
+                elif time.monotonic() < self._stt_reject_cooldown_until:
+                    LOGGER.debug(
+                        "[audio:%s] skipping segment during reject cooldown", self.camera
+                    )
+                else:
+                    self._stt_task = asyncio.create_task(self._handle_segment(segment))
+                    self._stt_task.add_done_callback(self._on_stt_task_done)
                 offset = self._frame_offset
                 buf_len = len(buf)
                 if not self.active_window_open():
@@ -153,6 +193,12 @@ class CameraAudioStreamWorker:
         if self._on_stt_result is not None:
             self._on_stt_result(result)
         if not result.accepted:
+            if result.reason in {"nospeech_or_empty", "below_min_words"} and (
+                self._stt_reject_cooldown_seconds > 0.0
+            ):
+                self._stt_reject_cooldown_until = (
+                    time.monotonic() + self._stt_reject_cooldown_seconds
+                )
             LOGGER.debug(
                 "[audio:%s] dropped segment (%dms, reason=%s, word_count=%d, char_len=%d)",
                 self.camera,
@@ -214,11 +260,18 @@ class CameraAudioStreamWorker:
             received_frames = False
             try:
                 while not stop_event.is_set():
-                    chunk = await queue.get()
+                    try:
+                        chunk = await asyncio.wait_for(
+                            queue.get(), timeout=_WINDOW_POLL_INTERVAL_SECONDS
+                        )
+                    except TimeoutError:
+                        if not self.active_window_open():
+                            break
+                        continue
                     if chunk is None:
                         break
                     received_frames = True
-                    await self.process_pcm16_chunk(chunk)
+                    await self.process_pcm16_chunk(chunk, await_stt=False)
                 if received_frames:
                     backoff = self.audio_cfg.reconnect_initial_seconds
             except asyncio.CancelledError:
@@ -231,6 +284,11 @@ class CameraAudioStreamWorker:
                 )
             finally:
                 session_stop.set()
+                if self._stt_task is not None and not self._stt_task.done():
+                    self._stt_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await self._stt_task
+                self._stt_task = None
                 if not reader_task.done():
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await reader_task
@@ -270,11 +328,17 @@ class CameraAudioStreamWorker:
                     break
                 now = time.monotonic()
                 if now >= next_window_check:
-                    if not self.active_window_open():
+                    if not self._window_open_event.is_set():
                         self.connected = False
                         break
                     next_window_check = now + _WINDOW_POLL_INTERVAL_SECONDS
-                for frame in packet.decode():
+                try:
+                    frames = packet.decode()
+                except av.FFmpegError as exc:
+                    self.dropped_frames += 1
+                    LOGGER.debug("[audio:%s] skipping corrupt audio packet: %s", self.camera, exc)
+                    continue
+                for frame in frames:
                     for resampled in resampler.resample(frame):
                         pcm = resampled.to_ndarray().tobytes()
                         if pcm:

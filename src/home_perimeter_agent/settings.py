@@ -201,6 +201,14 @@ class CameraConfig(BaseModel):
     audio: CameraAudioConfig = Field(default_factory=CameraAudioConfig)
 
 
+class ActivityMqttConfig(BaseModel):
+    """Real-time MQTT activity and findings publisher configuration."""
+
+    enabled: bool = False
+    topic_prefix: str = "perimeter/events"
+    stt_filtered_cooldown_seconds: float = Field(default=30.0, ge=0.0)
+
+
 class PerimeterConfig(BaseModel):
     """Typed schema loaded from perimeter.yaml."""
 
@@ -215,6 +223,7 @@ class PerimeterConfig(BaseModel):
     stt: SttConfig = Field(default_factory=SttConfig)
     audio_sentinel: AudioSentinelConfig = Field(default_factory=AudioSentinelConfig)
     lpr_vlm: LprVlmConfig = Field(default_factory=LprVlmConfig)
+    activity_mqtt: ActivityMqttConfig = Field(default_factory=ActivityMqttConfig)
     cameras: dict[str, CameraConfig] = Field(default_factory=dict)
 
     def is_recognized_resident(self, face_label: str | None) -> bool:

@@ -274,6 +274,11 @@ async def test_mqtt_idle_seeding_preserves_retained_and_live_states() -> None:
     sup.audio_publisher._publish = _capture_publish
     sup.lpr_publisher._publish = _capture_publish
     sup._loop = asyncio.get_running_loop()
+    # Mark cam_a and cam_b as having active audio workers (idle seeding skips cameras without one).
+    sup.audio_workers = [
+        type("_StubWorker", (), {"camera": "cam_a"})(),  # type: ignore[list-item]
+        type("_StubWorker", (), {"camera": "cam_b"})(),  # type: ignore[list-item]
+    ]
     # Cam B already has a retained message from broker; Cam C emits live anomaly during grace window
     sup._on_retained_state(sup.audio_publisher.state_topic("cam_b"))
     await asyncio.sleep(0)

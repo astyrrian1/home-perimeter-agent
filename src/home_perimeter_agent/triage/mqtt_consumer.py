@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -195,6 +196,7 @@ class FrigateMqttConsumer:
         password: str = "",
         client_id: str = "home-perimeter-agent",
         topic_prefix: str = "frigate",
+        availability_topic: str = "perimeter/status",
         state_topics: tuple[str, ...] = (),
         on_review: ReviewCallback | None = None,
         on_event: PersonCallback | None = None,
@@ -207,6 +209,7 @@ class FrigateMqttConsumer:
         self._password = password
         self._client_id = client_id
         self._topic_prefix = topic_prefix.strip().rstrip("/") or "frigate"
+        self._availability_topic = availability_topic.strip()
         self._reviews_topic = f"{self._topic_prefix}/reviews"
         self._events_topic = f"{self._topic_prefix}/events"
         self._state_topics = tuple(t for t in state_topics if t)
@@ -233,6 +236,8 @@ class FrigateMqttConsumer:
         )
         if self._username:
             client.username_pw_set(self._username, self._password or None)
+        if self._availability_topic:
+            client.will_set(self._availability_topic, payload="offline", qos=1, retain=True)
         client.on_connect = self._handle_connect
         client.on_disconnect = self._handle_disconnect
         client.on_message = self._handle_message
@@ -243,6 +248,12 @@ class FrigateMqttConsumer:
 
     def stop(self) -> None:
         if self._client is not None:
+            if self._connected and self._availability_topic:
+                info = self._client.publish(
+                    self._availability_topic, "offline", qos=1, retain=True
+                )
+                with contextlib.suppress(RuntimeError, ValueError):
+                    info.wait_for_publish(timeout=1.0)
             self._client.disconnect()
             self._client.loop_stop()
             self._client = None
@@ -263,6 +274,8 @@ class FrigateMqttConsumer:
     ) -> None:
         self._connected = reason_code == 0
         if self._connected:
+            if self._availability_topic:
+                client.publish(self._availability_topic, "online", qos=1, retain=True)
             client.subscribe(self._reviews_topic)
             client.subscribe(self._events_topic)
             for state_topic in self._state_topics:

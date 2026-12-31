@@ -45,7 +45,6 @@ class ButterworthHighPass2:
     def process_float32(self, samples: NDArray[np.float32]) -> NDArray[np.float32]:
         if samples.size == 0:
             return samples
-        out = np.empty(samples.size, dtype=np.float32)
         b0 = self._b0
         b1 = self._b1
         b2 = self._b2
@@ -53,17 +52,18 @@ class ButterworthHighPass2:
         a2 = self._a2
         z1 = self._z1
         z2 = self._z2
+        out: list[float] = []
+        append = out.append
 
-        for i in range(samples.size):
-            x = float(samples[i])
+        for x in samples.tolist():
             y = b0 * x + z1
             z1 = b1 * x - a1 * y + z2
             z2 = b2 * x - a2 * y
-            out[i] = y
+            append(y)
 
         self._z1 = z1
         self._z2 = z2
-        return out
+        return np.asarray(out, dtype=np.float32)
 
     def process_pcm16(self, pcm16: bytes) -> bytes:
         even = len(pcm16) - (len(pcm16) % 2)

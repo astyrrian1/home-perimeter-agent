@@ -144,7 +144,7 @@ async def test_standalone_static_state_and_webhook_events_and_sinks() -> None:
         assert notify_call[3]["camera"] == "front_entry"
         assert light_call[3]["entity_ids"] == ["light.front_entry"]
 
-        # Review L1 event triggers webhook notification
+        # Review L1 event for same event_id shares alert dedupe key with person event -> suppressed
         rev_resp = await client.post(
             "/v1/events/review",
             headers=auth_headers,
@@ -160,6 +160,24 @@ async def test_standalone_static_state_and_webhook_events_and_sinks() -> None:
             },
         )
         assert rev_resp.status_code == 200
+        assert sum(1 for c in webhook_calls if c[1].endswith("/notify")) == 1
+
+        # Escalating to L2 uses a distinct critical key -> fires a second notify
+        rev_l2_resp = await client.post(
+            "/v1/events/review",
+            headers=auth_headers,
+            json={
+                "review_id": "rev-100",
+                "camera": "front_entry",
+                "event_type": "update",
+                "threat_level": 2,
+                "title": "Escalated threat near walkway",
+                "short_summary": "Person attempted door handle.",
+                "zones": ["walkway"],
+                "event_id": "det-100",
+            },
+        )
+        assert rev_l2_resp.status_code == 200
         assert sum(1 for c in webhook_calls if c[1].endswith("/notify")) == 2
 
         # Flip notifications & lighting OFF via /v1/state -> zero new webhook calls

@@ -622,10 +622,13 @@ async def test_supervisor_review_dedupe_and_escalation(cfg: PerimeterConfig) -> 
     supervisor = PerimeterSupervisor(Settings(ha_url="", mqtt_host=""), cfg)
     executed: list[tuple[object, ...]] = []
 
-    async def fake_execute(actions: tuple[object, ...]) -> None:
+    async def fake_execute(
+        actions: tuple[object, ...], keys: list[tuple[str, ...] | None]
+    ) -> list[tuple[str, ...]]:
         executed.append(actions)
+        return [k for k in keys if k is not None]
 
-    supervisor._execute_actions_locked = fake_execute  # type: ignore[method-assign]
+    supervisor._execute_actions_split = fake_execute  # type: ignore[method-assign]
     supervisor.ha_client.store.update(cfg.house.alarm_entity, "armed_night")
     supervisor.ha_client.store.update(cfg.house.quiet_hours_entity, "on")
     supervisor.ha_client.store.update(cfg.house.toggles.notifications_enabled, "on")
@@ -723,7 +726,7 @@ async def test_execute_actions_revalidates_toggles_and_hydration_before_writes(
     ):
         supervisor.ha_client.store.update(ent, "on")
     supervisor.ha_client._hydrated = False
-    await supervisor._execute_actions_locked(actions)
+    await supervisor._execute_actions_split(actions, [None] * len(actions))
     assert ha_calls == []
     assert voice_calls == []
     assert supervisor.metrics.actions_suppressed == len(actions)
@@ -738,7 +741,7 @@ async def test_execute_actions_revalidates_toggles_and_hydration_before_writes(
         t.garage_voice_enabled,
     ):
         supervisor.ha_client.store.update(ent, "off")
-    await supervisor._execute_actions_locked(actions)
+    await supervisor._execute_actions_split(actions, [None] * len(actions))
     assert ha_calls == []
     assert voice_calls == []
     assert supervisor.metrics.actions_suppressed == len(actions) * 2
@@ -746,8 +749,9 @@ async def test_execute_actions_revalidates_toggles_and_hydration_before_writes(
     # 3. StopVoiceSessionAction safety teardown still executes even when toggles are OFF
     supervisor._active_session_id = "sess-99"
     supervisor._active_voice_zone = "garage"
-    await supervisor._execute_actions_locked(
-        (StopVoiceSessionAction(session_id="sess-99", reason="garage_door_opened"),)
+    await supervisor._execute_actions_split(
+        (StopVoiceSessionAction(session_id="sess-99", reason="garage_door_opened"),),
+        [None],
     )
     assert voice_calls == ["DELETE /v1/sessions/sess-99"]
     assert supervisor._active_session_id is None
@@ -1071,10 +1075,13 @@ async def test_night_deterrence_respects_min_deterrence_dwell_seconds(
     sup = PerimeterSupervisor(Settings(_env_file=None, ha_url="", mqtt_host=""), dwell_cfg)  # type: ignore[call-arg]
     executed: list[str] = []
 
-    async def fake_exec(actions: tuple[object, ...]) -> None:
+    async def fake_exec(
+        actions: tuple[object, ...], keys: list[tuple[str, ...] | None]
+    ) -> list[tuple[str, ...]]:
         executed.extend(type(a).__name__ for a in actions)
+        return [k for k in keys if k is not None]
 
-    sup._execute_actions_locked = fake_exec  # type: ignore[method-assign]
+    sup._execute_actions_split = fake_exec  # type: ignore[method-assign]
     sup.ha_client.store.update(dwell_cfg.house.alarm_entity, "armed_night")
     sup.ha_client.store.update(dwell_cfg.house.quiet_hours_entity, "on")
     for ent in (
@@ -1156,7 +1163,7 @@ async def test_custom_announce_toggle_and_non_garage_duplex_door_stop(
             if isinstance(a, StopVoiceSessionAction):
                 stopped.append(a.session_id)
 
-    sup._execute_actions_locked = fake_exec  # type: ignore[method-assign]
+    sup._execute_session_actions_locked = fake_exec  # type: ignore[method-assign]
     sup._active_session_id = "sess-front-door-1"
     sup._active_voice_zone = "front_door"
     sup.ha_client.store.update(custom_cfg.house.garage_door_entity, "open")

@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import uvicorn
@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 
 from . import __version__
+from .activity_mqtt import PerimeterActivityMqttPublisher
 from .adapters import (
     ActionSink,
     CompositeActionSink,
@@ -45,7 +46,7 @@ from .settings import (
     load_templates_config,
 )
 from .triage.context_sync import ContextSync
-from .triage.lpr_vlm import LprMqttPublisher, LprVlmClient
+from .triage.lpr_vlm import LprInspection, LprMqttPublisher, LprVlmClient
 from .triage.mqtt_consumer import FrigateMqttConsumer
 from .triage.notifier import PerimeterNotifier
 from .triage.policy import (
@@ -126,13 +127,43 @@ class BoundedTtlDedupe:
         self._ttl_seconds = ttl_seconds
         self._max_entries = max_entries
         self._seen: dict[tuple[str, ...], float] = {}
+        self._in_flight: set[tuple[str, ...]] = set()
 
-    def seen_or_mark(self, key: tuple[str, ...]) -> bool:
-        now = time.monotonic()
+    def _prune(self, now: float) -> None:
         expired = [k for k, ts in self._seen.items() if (now - ts) >= self._ttl_seconds]
         for k in expired:
             self._seen.pop(k, None)
-        if key in self._seen:
+
+    def is_seen(self, key: tuple[str, ...]) -> bool:
+        self._prune(time.monotonic())
+        return key in self._seen
+
+    def mark(self, key: tuple[str, ...]) -> None:
+        now = time.monotonic()
+        self._prune(now)
+        if key not in self._seen and len(self._seen) >= self._max_entries:
+            oldest = min(self._seen, key=lambda k: self._seen[k])
+            self._seen.pop(oldest, None)
+        self._seen[key] = now
+
+    def try_reserve(self, key: tuple[str, ...]) -> bool:
+        """Synchronously reserve a key as in-flight if neither seen nor already reserved."""
+        self._prune(time.monotonic())
+        if key in self._seen or key in self._in_flight:
+            return False
+        self._in_flight.add(key)
+        return True
+
+    def release(self, key: tuple[str, ...], *, mark_seen: bool) -> None:
+        """Release an in-flight reservation, optionally marking the key as seen."""
+        self._in_flight.discard(key)
+        if mark_seen:
+            self.mark(key)
+
+    def seen_or_mark(self, key: tuple[str, ...]) -> bool:
+        now = time.monotonic()
+        self._prune(now)
+        if key in self._seen or key in self._in_flight:
             return True
         if len(self._seen) >= self._max_entries:
             oldest = min(self._seen, key=lambda k: self._seen[k])
@@ -159,7 +190,15 @@ class AgentMetrics:
     lpr_vlm_latency_ms_last: float = 0.0
     actions_executed: int = 0
     actions_suppressed: int = 0
+    actions_suppressed_by_reason: dict[str, int] = field(default_factory=dict)
     errors: int = 0
+
+    def record_suppressed(self, reason: str) -> None:
+        self.actions_suppressed += 1
+        key = (reason or "unknown").strip() or "unknown"
+        self.actions_suppressed_by_reason[key] = (
+            self.actions_suppressed_by_reason.get(key, 0) + 1
+        )
 
     def record_lpr_retry(self) -> None:
         self.lpr_vlm_retries += 1
@@ -256,6 +295,17 @@ class AgentMetrics:
             "# TYPE perimeter_errors_total counter",
             f"perimeter_errors_total {self.errors}",
         ]
+        if self.actions_suppressed_by_reason:
+            lines.extend(
+                [
+                    "# HELP perimeter_actions_suppressed_by_reason_total Suppressed policy decisions broken down by reason.",
+                    "# TYPE perimeter_actions_suppressed_by_reason_total counter",
+                ]
+            )
+            for reason, count in sorted(self.actions_suppressed_by_reason.items()):
+                lines.append(
+                    f'perimeter_actions_suppressed_by_reason_total{{reason="{_esc_label(reason)}"}} {count}'
+                )
         if audio_workers:
             lines.extend(
                 [
@@ -439,6 +489,7 @@ class PerimeterSupervisor:
             settings.ha_token.get_secret_value(),
             watched_entities=cfg.house.watched_entities(),
             on_state_change=self._on_ha_state_change,
+            on_hydrated=self._on_ha_hydrated,
         )
         self.static_state: StaticStateBackend | None = None
         if self.backends["state_backend"] == "static":
@@ -505,6 +556,10 @@ class PerimeterSupervisor:
             discovery_prefix=cfg.lpr_vlm.ha_discovery_prefix,
             model_id=cfg.lpr_vlm.model_id,
         )
+        self.activity_publisher = PerimeterActivityMqttPublisher(
+            self.mqtt.publish,
+            cfg.activity_mqtt,
+        )
         self.audio_workers: list[CameraAudioStreamWorker] = []
 
     def snapshot(self) -> HouseSnapshot:
@@ -548,8 +603,10 @@ class PerimeterSupervisor:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=delay_seconds)
             if self._stop_event.is_set():
                 return
+        active_audio_cams = {w.camera for w in self.audio_workers}
+        audio_active = self.is_audio_enabled()
         for cam_id, cam_cfg in self.cfg.cameras.items():
-            if cam_cfg.audio.enabled:
+            if cam_cfg.audio.enabled and cam_id in active_audio_cams and audio_active:
                 topic = self.audio_publisher.state_topic(cam_id)
                 if topic not in self._seen_retained_topics:
                     self._seen_retained_topics.add(topic)
@@ -576,6 +633,69 @@ class PerimeterSupervisor:
             self._active_session_id = None
             self._active_voice_zone = None
 
+    def _make_stt_result_handler(self, camera: str) -> Callable[[TranscriptionResult], None]:
+        def _handle(result: TranscriptionResult) -> None:
+            self.metrics.record_stt_result(result)
+            if not result.accepted and result.reason != "empty_audio":
+                self.activity_publisher.publish_event(
+                    "audio",
+                    "stt_filtered",
+                    camera=camera,
+                    severity="debug",
+                    data={
+                        "reason": result.reason,
+                        "word_count": len(result.words),
+                        "latency_ms": result.latency_ms,
+                    },
+                )
+
+        return _handle
+
+    def _publish_house_state(
+        self,
+        snap: HouseSnapshot,
+        *,
+        trigger_entity: str | None = None,
+    ) -> None:
+        t = snap.toggles
+        data: dict[str, Any] = {
+            "alarm_state": snap.alarm_state,
+            "house_occupied": snap.occupied,
+            "quiet_hours": snap.quiet_hours,
+            "guest_mode": snap.guest_mode,
+            "garage_door": snap.garage_door,
+            "secondary_garage_door": snap.secondary_garage_door,
+            "front_gate": snap.front_gate,
+            "active_toggles": {
+                "notifications_enabled": t.can_notify(),
+                "garage_voice_enabled": t.can_garage_voice(),
+                "front_yard_announce_enabled": t.can_front_yard_announce(),
+                "delivery_announce_enabled": t.can_delivery_announce(),
+                "lighting_enabled": t.can_control_lights(),
+                "audio_sentinel_enabled": t.can_audio_sentinel(),
+            },
+        }
+        if trigger_entity:
+            data["trigger_entity"] = trigger_entity
+        self.activity_publisher.publish_event(
+            "context",
+            "house_state",
+            camera=None,
+            severity="info",
+            data=data,
+        )
+
+    def _action_target(self, action: PolicyAction) -> tuple[str | None, str | None]:
+        if isinstance(action, NotifyAction):
+            return action.camera, None
+        if isinstance(action, (StartVoiceSessionAction, AnnounceAction)):
+            return None, action.zone_id
+        if isinstance(action, StopVoiceSessionAction):
+            return None, self._active_voice_zone
+        if isinstance(action, LightAction):
+            return None, action.area_id
+        return None, None
+
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
         self._loop = loop
@@ -600,7 +720,7 @@ class PerimeterSupervisor:
                 is_audio_enabled=self.is_audio_enabled,
                 is_window_active=lambda: self.snapshot().is_secure_or_quiet,
                 on_anomaly=self._on_audio_anomaly,
-                on_stt_result=self.metrics.record_stt_result,
+                on_stt_result=self._make_stt_result_handler(cam_id),
             )
             self.audio_workers.append(worker)
             self._tasks.append(asyncio.create_task(worker.run(self._stop_event)))
@@ -633,6 +753,15 @@ class PerimeterSupervisor:
         if self.state_backend is not self.ha_client:
             await self.state_backend.aclose()
 
+    async def _on_ha_hydrated(self) -> None:
+        snap = self.snapshot()
+        self._publish_house_state(snap)
+        try:
+            await self.context_sync.sync_house_state(snap)
+        except Exception:
+            self.metrics.errors += 1
+            LOGGER.debug("Failed initial house_state sync after HA hydration", exc_info=True)
+
     async def _on_ha_state_change(
         self,
         entity_id: str,
@@ -640,20 +769,33 @@ class PerimeterSupervisor:
         new_state: str | None,
     ) -> None:
         snap = self.snapshot()
+        self._publish_house_state(snap, trigger_entity=entity_id)
         try:
             await self.context_sync.sync_house_state(snap)
         except Exception:
             self.metrics.errors += 1
             LOGGER.debug("Failed syncing house_state to voice backend", exc_info=True)
 
-        if entity_id == self.cfg.house.garage_door_entity or (
+        garage_entities = {
+            e
+            for e in (
+                self.cfg.house.garage_door_entity,
+                self.cfg.house.secondary_garage_door_entity,
+            )
+            if e
+        }
+        if entity_id in garage_entities or (
             self._active_session_id is not None and snap.is_garage_door_open
         ):
             async with self._session_lock:
                 door_state = (
-                    new_state
-                    if entity_id == self.cfg.house.garage_door_entity
-                    else snap.garage_door
+                    "open"
+                    if snap.is_garage_door_open
+                    else (
+                        new_state
+                        if entity_id in garage_entities
+                        else snap.garage_door
+                    )
                 )
                 decision = evaluate_garage_door_change(
                     door_state,
@@ -661,19 +803,118 @@ class PerimeterSupervisor:
                     active_voice_zone=self._active_voice_zone,
                     garage_zones=self.cfg.duplex_voice_zones(),
                 )
-                await self._execute_actions_locked(decision.actions)
+                await self._execute_session_actions_locked(decision.actions)
 
     async def _on_review(self, event: ReviewEvent) -> None:
         self.metrics.reviews_received += 1
         decision = evaluate_review(event, self.snapshot(), self.cfg, templates=self.templates)
         if decision.suppressed or not decision.actions:
-            self.metrics.actions_suppressed += 1
+            self.metrics.record_suppressed(decision.reason)
+            self.activity_publisher.publish_event(
+                "triage",
+                "review_evaluated",
+                camera=event.camera,
+                severity="info",
+                data={
+                    "review_id": event.review_id,
+                    "event_id": event.event_id,
+                    "threat_level": event.threat_level,
+                    "suppressed": True,
+                    "reason": decision.reason,
+                    "action_types": [],
+                },
+            )
             return
-        # Dedupe repeated updates at the same (review_id, threat_level) while allowing L1->L2 escalation.
-        if self._action_dedupe.seen_or_mark(("review", event.review_id, str(event.threat_level))):
-            self.metrics.actions_suppressed += 1
+        if event.threat_level == 1 and event.event_id:
+            review_key = ("alert", event.event_id, "review_l1")
+        elif event.threat_level >= 2:
+            review_key = ("critical", event.event_id or event.review_id, str(event.threat_level))
+        else:
+            review_key = ("review", event.review_id, str(event.threat_level))
+        if not self._action_dedupe.try_reserve(review_key):
+            self.metrics.record_suppressed("deduped_review")
+            self.activity_publisher.publish_event(
+                "triage",
+                "review_evaluated",
+                camera=event.camera,
+                severity="info",
+                data={
+                    "review_id": event.review_id,
+                    "event_id": event.event_id,
+                    "threat_level": event.threat_level,
+                    "suppressed": True,
+                    "reason": "deduped_review",
+                    "action_types": [],
+                },
+            )
             return
-        await self._execute_actions(decision.actions)
+        reserved_action_keys: list[tuple[str, ...]] = []
+        executed_keys: list[tuple[str, ...]] = []
+        mark_review = False
+        try:
+            # Also filter individual actions against shared alert dedupe keys (e.g., person already alerted L1).
+            filtered: list[PolicyAction] = []
+            action_keys: list[tuple[str, ...] | None] = []
+            for action in decision.actions:
+                if isinstance(action, StopVoiceSessionAction):
+                    filtered.append(action)
+                    action_keys.append(None)
+                    continue
+                if event.threat_level == 1 and event.event_id:
+                    akey = ("alert", event.event_id, type(action).__name__)
+                elif event.threat_level >= 2:
+                    akey = ("critical", event.event_id or event.review_id, type(action).__name__)
+                else:
+                    akey = ("review", event.review_id, type(action).__name__)
+                if not self._action_dedupe.try_reserve(akey):
+                    self.metrics.record_suppressed("deduped_action")
+                    continue
+                filtered.append(action)
+                action_keys.append(akey)
+                reserved_action_keys.append(akey)
+            if not filtered:
+                self.activity_publisher.publish_event(
+                    "triage",
+                    "review_evaluated",
+                    camera=event.camera,
+                    severity="info",
+                    data={
+                        "review_id": event.review_id,
+                        "event_id": event.event_id,
+                        "threat_level": event.threat_level,
+                        "suppressed": True,
+                        "reason": "deduped_action",
+                        "action_types": [],
+                    },
+                )
+                return
+            sev = (
+                "critical"
+                if event.threat_level >= 2
+                else ("warning" if event.threat_level >= 1 else "info")
+            )
+            self.activity_publisher.publish_event(
+                "triage",
+                "review_evaluated",
+                camera=event.camera,
+                severity=sev,
+                data={
+                    "review_id": event.review_id,
+                    "event_id": event.event_id,
+                    "threat_level": event.threat_level,
+                    "suppressed": False,
+                    "reason": decision.reason,
+                    "action_types": [type(a).__name__ for a in filtered],
+                },
+            )
+            executed_keys = await self._execute_actions_split(tuple(filtered), action_keys)
+            attempted = [k for k in action_keys if k is not None]
+            mark_review = bool(attempted and len(executed_keys) == len(attempted))
+        finally:
+            executed_set = set(executed_keys)
+            for k in reserved_action_keys:
+                self._action_dedupe.release(k, mark_seen=(k in executed_set))
+            self._action_dedupe.release(review_key, mark_seen=mark_review)
 
     def _box_area_ratio(self, event: PersonEvent, cam: CameraConfig) -> float | None:
         if event.box is None:
@@ -692,7 +933,8 @@ class PerimeterSupervisor:
             return
         if event.event_type not in {"update", "end"}:
             return
-        if event.label.strip().lower() not in {"car", "license_plate"}:
+        label_lower = event.label.strip().lower()
+        if label_lower not in {"car", "license_plate"}:
             return
         cam = self.cfg.cameras.get(event.camera)
         if cam is None:
@@ -704,7 +946,7 @@ class PerimeterSupervisor:
             allowed = {z.lower() for z in cam.private_zones}
             if not any(z.lower() in allowed for z in event.zones):
                 return
-        if self.cfg.lpr_vlm.min_car_area_ratio > 0.0:
+        if label_lower != "license_plate" and self.cfg.lpr_vlm.min_car_area_ratio > 0.0:
             area_ratio = self._box_area_ratio(event, cam)
             if area_ratio is not None and area_ratio < self.cfg.lpr_vlm.min_car_area_ratio:
                 return
@@ -713,24 +955,55 @@ class PerimeterSupervisor:
             or event.license_plate_score >= self.cfg.lpr_vlm.min_frigate_score
         ):
             return
+        if len(self._lpr_tasks) >= 8:
+            self.metrics.record_suppressed("lpr_queue_full")
+            return
+        if self._action_dedupe.is_seen(("lpr_vlm_rescued", event.event_id)):
+            return
+        stage_key = (
+            ("lpr_vlm_end", event.event_id)
+            if event.event_type == "end"
+            else ("lpr_vlm_update", event.event_id)
+        )
+        if self._action_dedupe.is_seen(stage_key):
+            return
         now = time.monotonic()
-        last_ts = self._lpr_last_run.get(event.camera, 0.0)
-        if last_ts > 0.0 and (now - last_ts) < self.cfg.lpr_vlm.cooldown_seconds:
-            return
-        if self._action_dedupe.seen_or_mark(("lpr_vlm", event.event_id)):
-            return
+        if event.event_type != "end":
+            last_ts = self._lpr_last_run.get(event.camera, 0.0)
+            if last_ts > 0.0 and (now - last_ts) < self.cfg.lpr_vlm.cooldown_seconds:
+                return
+        self._action_dedupe.mark(stage_key)
         self._lpr_last_run[event.camera] = now
         task = asyncio.create_task(self._run_lpr_vlm_second_pass(event, cam))
         self._lpr_tasks.add(task)
         task.add_done_callback(self._lpr_tasks.discard)
 
+    def _on_lpr_inspection(self, inspection: LprInspection) -> None:
+        self.activity_publisher.publish_event(
+            "lpr",
+            "inspected",
+            camera=inspection.camera,
+            severity="info",
+            data={
+                "event_id": inspection.event_id,
+                "source": inspection.source,
+                "plate_present": inspection.plate_present,
+                "latency_ms": inspection.latency_ms,
+                "crop_size": list(inspection.crop_size),
+                "confidence": inspection.confidence,
+            },
+        )
+
     async def _run_lpr_vlm_second_pass(self, event: PersonEvent, cam: CameraConfig) -> None:
+        if self._action_dedupe.is_seen(("lpr_vlm_rescued", event.event_id)):
+            return
         stream = cam.lpr_vlm_stream or ""
         try:
             result = await self.lpr_vlm_client.read_plate(
                 camera=event.camera,
                 event_id=event.event_id,
                 stream=stream,
+                label=event.label,
                 snapshot_url=cam.lpr_vlm_snapshot_url,
                 box=event.box,
                 detect_width=cam.detect_width,
@@ -738,6 +1011,7 @@ class PerimeterSupervisor:
                 stop_event=self._stop_event,
                 on_retry=self.metrics.record_lpr_retry,
                 on_complete=self.metrics.record_lpr_complete,
+                on_inspection=self._on_lpr_inspection,
             )
         except Exception:
             self.metrics.errors += 1
@@ -745,9 +1019,24 @@ class PerimeterSupervisor:
             return
         if result is None:
             return
+        self._action_dedupe.mark(("lpr_vlm_rescued", event.event_id))
         self.metrics.lpr_vlm_rescued += 1
         self._seen_retained_topics.add(self.lpr_publisher.state_topic(result.camera))
         self.lpr_publisher.publish_plate(result)
+        self.activity_publisher.publish_event(
+            "lpr",
+            "rescued",
+            camera=result.camera,
+            severity="info",
+            data={
+                "event_id": result.event_id,
+                "plate": result.plate,
+                "confidence": result.confidence,
+                "latency_ms": result.latency_ms,
+                "crop_size": list(result.crop_size),
+                "source": result.source,
+            },
+        )
         if (
             cam.arrival_context_source
             and self.state_backend.hydrated
@@ -767,61 +1056,137 @@ class PerimeterSupervisor:
     async def _on_person_event(self, event: PersonEvent) -> None:
         self.metrics.events_received += 1
         self._maybe_schedule_lpr_vlm(event)
-        async with self._session_lock:
-            if event.event_type != "end" and self._active_session_id is not None:
+        cam = self.cfg.cameras.get(event.camera)
+        if cam is None:
+            self.metrics.record_suppressed("unknown_camera")
+            return
+        if not cam.triage_enabled:
+            self.metrics.record_suppressed("triage_disabled")
+            return
+        if event.event_type != "end" and self._active_session_id is not None:
+            async with self._session_lock:
                 await self._reconcile_active_session()
-            decision = evaluate_person_event(
-                event,
-                self.snapshot(),
-                self.cfg,
-                active_session_id=self._active_session_id,
-                active_voice_zone=self._active_voice_zone,
-                arrival_context=self._last_arrival_context,
-                templates=self.templates,
+        async with self._session_lock:
+            active_sid = self._active_session_id
+            active_zone = self._active_voice_zone
+        decision = evaluate_person_event(
+            event,
+            self.snapshot(),
+            self.cfg,
+            active_session_id=active_sid,
+            active_voice_zone=active_zone,
+            arrival_context=self._last_arrival_context,
+            templates=self.templates,
+        )
+        if decision.suppressed or not decision.actions:
+            self.metrics.record_suppressed(decision.reason)
+            self.activity_publisher.publish_event(
+                "triage",
+                "object_evaluated",
+                camera=event.camera,
+                severity="info",
+                data={
+                    "event_id": event.event_id,
+                    "zones": list(event.zones),
+                    "suppressed": True,
+                    "reason": decision.reason,
+                    "action_types": [],
+                },
             )
-            if decision.suppressed or not decision.actions:
-                self.metrics.actions_suppressed += 1
-                return
-            filtered: list[PolicyAction] = []
+            if decision.reason == "recognized_resident":
+                self.activity_publisher.publish_event(
+                    "context",
+                    "arrival",
+                    camera=event.camera,
+                    severity="info",
+                    data={
+                        "event_id": event.event_id,
+                        "zones": list(event.zones),
+                        "resident": event.recognized_face,
+                        "reason": decision.reason,
+                    },
+                )
+            return
+        filtered: list[PolicyAction] = []
+        action_keys: list[tuple[str, ...] | None] = []
+        reserved_keys: list[tuple[str, ...]] = []
+        executed_keys: list[tuple[str, ...]] = []
+        try:
             for action in decision.actions:
                 if isinstance(action, StopVoiceSessionAction):
                     filtered.append(action)
+                    action_keys.append(None)
                     continue
-                dedupe_key = ("event", event.event_id, type(action).__name__)
-                if self._action_dedupe.seen_or_mark(dedupe_key):
-                    self.metrics.actions_suppressed += 1
+                dedupe_key = (
+                    ("alert", event.event_id, type(action).__name__)
+                    if isinstance(action, (AnnounceAction, NotifyAction, LightAction))
+                    else ("event", event.event_id, type(action).__name__)
+                )
+                if not self._action_dedupe.try_reserve(dedupe_key):
+                    self.metrics.record_suppressed("deduped_event")
                     continue
                 filtered.append(action)
+                action_keys.append(dedupe_key)
+                reserved_keys.append(dedupe_key)
+            self.activity_publisher.publish_event(
+                "triage",
+                "object_evaluated",
+                camera=event.camera,
+                severity="info" if not filtered else "warning",
+                data={
+                    "event_id": event.event_id,
+                    "zones": list(event.zones),
+                    "suppressed": not bool(filtered),
+                    "reason": decision.reason if filtered else "deduped_event",
+                    "action_types": [type(a).__name__ for a in filtered],
+                },
+            )
             if filtered:
-                await self._execute_actions_locked(tuple(filtered))
+                executed_keys = await self._execute_actions_split(tuple(filtered), action_keys)
+        finally:
+            executed_set = set(executed_keys)
+            for k in reserved_keys:
+                self._action_dedupe.release(k, mark_seen=(k in executed_set))
 
     async def _on_audio_anomaly(self, event: AudioAnomalyEvent) -> None:
         if not self.is_audio_enabled():
-            self.metrics.actions_suppressed += 1
+            self.metrics.record_suppressed("audio_disabled")
             return
         snap = self.snapshot()
         cam = self.cfg.cameras.get(event.camera)
         if cam is None:
-            self.metrics.actions_suppressed += 1
+            self.metrics.record_suppressed("unknown_camera")
             return
         if not (snap.is_secure_or_quiet or cam.audio.always_on):
-            self.metrics.actions_suppressed += 1
+            self.metrics.record_suppressed("audio_outside_window")
             return
         if await self.voice_client.is_duplex_active():
-            self.metrics.actions_suppressed += 1
+            self.metrics.record_suppressed("doorbell_duplex_active")
             return
         # Revalidate opt-in toggle after awaiting voice backend before publishing or executing.
         if not self.is_audio_enabled():
-            self.metrics.actions_suppressed += 1
+            self.metrics.record_suppressed("audio_disabled")
             return
         snap = self.snapshot()
 
         self.metrics.audio_anomalies += 1
         self._seen_retained_topics.add(self.audio_publisher.state_topic(event.camera))
         self.audio_publisher.publish_anomaly(event)
+        self.activity_publisher.publish_event(
+            "audio",
+            "transcript",
+            camera=event.camera,
+            severity="info",
+            data={
+                "transcript": event.transcript,
+                "duration_ms": event.duration_ms,
+                "vad_peak": event.vad_peak,
+                "snapshot_url": event.snapshot_url,
+            },
+        )
         decision = evaluate_audio_anomaly(event, snap, self.cfg, templates=self.templates)
         if decision.suppressed:
-            self.metrics.actions_suppressed += 1
+            self.metrics.record_suppressed(decision.reason)
         await self._execute_actions(decision.actions)
 
     def _is_action_permitted(self, action: PolicyAction) -> bool:
@@ -856,61 +1221,175 @@ class PerimeterSupervisor:
         return True
 
     async def _execute_actions(self, actions: tuple[PolicyAction, ...]) -> None:
-        async with self._session_lock:
-            await self._execute_actions_locked(actions)
+        await self._execute_actions_split(actions, [None] * len(actions))
 
-    async def _execute_actions_locked(self, actions: tuple[PolicyAction, ...]) -> None:
+    async def _execute_session_actions_locked(self, actions: tuple[PolicyAction, ...]) -> None:
         for action in actions:
-            if not self._is_action_permitted(action):
-                self.metrics.actions_suppressed += 1
-                LOGGER.debug(
-                    "Suppressed perimeter action %s at execution time (hydrated=%s)",
-                    type(action).__name__,
-                    self.state_backend.hydrated,
+            await self._execute_single_action_locked(action)
+
+    async def _execute_actions_split(
+        self,
+        actions: tuple[PolicyAction, ...],
+        keys: Sequence[tuple[str, ...] | None],
+    ) -> list[tuple[str, ...]]:
+        """Execute session mutations under _session_lock and slow network I/O outside it."""
+        executed_keys: list[tuple[str, ...]] = []
+        for action, key in zip(actions, keys, strict=True):
+            if isinstance(action, (StartVoiceSessionAction, StopVoiceSessionAction)):
+                async with self._session_lock:
+                    ok = await self._execute_single_action_locked(action)
+            else:
+                ok = await self._execute_single_action_unlocked(action)
+            if ok and key is not None:
+                executed_keys.append(key)
+        return executed_keys
+
+    async def _execute_single_action_locked(self, action: PolicyAction) -> bool:
+        cam, zone = self._action_target(action)
+        action_type = type(action).__name__
+        if not self._is_action_permitted(action):
+            self.metrics.record_suppressed("action_toggle_or_hydration")
+            LOGGER.debug(
+                "Suppressed perimeter action %s at execution time (hydrated=%s)",
+                action_type,
+                self.state_backend.hydrated,
+            )
+            self.activity_publisher.publish_event(
+                "action",
+                "suppressed",
+                camera=cam,
+                severity="info",
+                data={
+                    "action_type": action_type,
+                    "camera": cam,
+                    "zone": zone,
+                    "reason": "action_toggle_or_hydration",
+                },
+            )
+            return False
+        try:
+            if isinstance(action, StartVoiceSessionAction):
+                resp = await self.voice_client.start_session(
+                    zone_id=action.zone_id,
+                    event_id=action.event_id,
+                    trigger_reason=action.trigger_reason,
+                    context=action.context,
                 )
-                continue
-            try:
-                if isinstance(action, SetContextAction):
-                    self._last_arrival_context = action.note
-                    await self.context_sync.push_driveway_arrival(
-                        action.note,
-                        ttl_seconds=action.ttl_seconds,
-                    )
-                elif isinstance(action, StartVoiceSessionAction):
-                    resp = await self.voice_client.start_session(
-                        zone_id=action.zone_id,
-                        event_id=action.event_id,
-                        trigger_reason=action.trigger_reason,
-                        context=action.context,
-                    )
-                    if resp.ok and resp.active_session_id:
-                        self._active_session_id = resp.active_session_id
-                        self._active_voice_zone = action.zone_id
-                elif isinstance(action, StopVoiceSessionAction):
-                    await self.voice_client.stop_session(action.session_id, reason=action.reason)
-                    if self._active_session_id == action.session_id:
-                        self._active_session_id = None
-                        self._active_voice_zone = None
-                elif isinstance(action, AnnounceAction):
-                    await self.voice_client.announce(
-                        zone_id=action.zone_id,
-                        mode=action.mode,
-                        text=action.text,
-                        directive=action.directive,
-                        tone=action.tone,
-                        include_snapshot=action.include_snapshot,
-                        context=action.context,
-                        if_busy=action.if_busy,
-                        event_id=action.event_id,
-                    )
-                elif isinstance(action, NotifyAction):
-                    await self.action_sink.notify(action)
-                elif isinstance(action, LightAction):
-                    await self.action_sink.trigger_lights(action)
-                self.metrics.actions_executed += 1
-            except Exception:
-                self.metrics.errors += 1
-                LOGGER.exception("Failed executing perimeter action: %s", type(action).__name__)
+                if resp.ok and resp.active_session_id:
+                    self._active_session_id = resp.active_session_id
+                    self._active_voice_zone = action.zone_id
+            elif isinstance(action, StopVoiceSessionAction):
+                await self.voice_client.stop_session(action.session_id, reason=action.reason)
+                if self._active_session_id == action.session_id:
+                    self._active_session_id = None
+                    self._active_voice_zone = None
+            else:
+                return await self._execute_single_action_unlocked(action)
+            self.metrics.actions_executed += 1
+            self.activity_publisher.publish_event(
+                "action",
+                "executed",
+                camera=cam,
+                severity="info",
+                data={
+                    "action_type": action_type,
+                    "camera": cam,
+                    "zone": zone,
+                },
+            )
+            return True
+        except Exception as exc:
+            self.metrics.errors += 1
+            LOGGER.exception("Failed executing perimeter action: %s", action_type)
+            self.activity_publisher.publish_event(
+                "action",
+                "failed",
+                camera=cam,
+                severity="error",
+                data={
+                    "action_type": action_type,
+                    "camera": cam,
+                    "zone": zone,
+                    "error": str(exc),
+                },
+            )
+            return False
+
+    async def _execute_single_action_unlocked(self, action: PolicyAction) -> bool:
+        cam, zone = self._action_target(action)
+        action_type = type(action).__name__
+        if not self._is_action_permitted(action):
+            self.metrics.record_suppressed("action_toggle_or_hydration")
+            LOGGER.debug(
+                "Suppressed perimeter action %s at execution time (hydrated=%s)",
+                action_type,
+                self.state_backend.hydrated,
+            )
+            self.activity_publisher.publish_event(
+                "action",
+                "suppressed",
+                camera=cam,
+                severity="info",
+                data={
+                    "action_type": action_type,
+                    "camera": cam,
+                    "zone": zone,
+                    "reason": "action_toggle_or_hydration",
+                },
+            )
+            return False
+        try:
+            if isinstance(action, SetContextAction):
+                self._last_arrival_context = action.note
+                await self.context_sync.push_driveway_arrival(
+                    action.note,
+                    ttl_seconds=action.ttl_seconds,
+                )
+            elif isinstance(action, AnnounceAction):
+                await self.voice_client.announce(
+                    zone_id=action.zone_id,
+                    mode=action.mode,
+                    text=action.text,
+                    directive=action.directive,
+                    tone=action.tone,
+                    include_snapshot=action.include_snapshot,
+                    context=action.context,
+                    if_busy=action.if_busy,
+                    event_id=action.event_id,
+                )
+            elif isinstance(action, NotifyAction):
+                await self.action_sink.notify(action)
+            elif isinstance(action, LightAction):
+                await self.action_sink.trigger_lights(action)
+            self.metrics.actions_executed += 1
+            self.activity_publisher.publish_event(
+                "action",
+                "executed",
+                camera=cam,
+                severity="info",
+                data={
+                    "action_type": action_type,
+                    "camera": cam,
+                    "zone": zone,
+                },
+            )
+            return True
+        except Exception as exc:
+            self.metrics.errors += 1
+            LOGGER.exception("Failed executing perimeter action: %s", action_type)
+            self.activity_publisher.publish_event(
+                "action",
+                "failed",
+                camera=cam,
+                severity="error",
+                data={
+                    "action_type": action_type,
+                    "camera": cam,
+                    "zone": zone,
+                    "error": str(exc),
+                },
+            )
+            return False
 
 
 def _redact_secret(value: str) -> str:

@@ -150,11 +150,25 @@ class HouseSnapshot:
 
     @property
     def is_garage_door_closed(self) -> bool:
-        return is_strictly_closed(self.garage_door)
+        if not is_strictly_closed(self.garage_door):
+            return False
+        if self.secondary_garage_door is not None:
+            return is_strictly_closed(self.secondary_garage_door)
+        return True
 
     @property
     def is_garage_door_open(self) -> bool:
-        return is_strictly_open(self.garage_door) or normalize_state(self.garage_door) == "opening"
+        primary_open = (
+            is_strictly_open(self.garage_door) or normalize_state(self.garage_door) == "opening"
+        )
+        if primary_open:
+            return True
+        if self.secondary_garage_door is not None:
+            return (
+                is_strictly_open(self.secondary_garage_door)
+                or normalize_state(self.secondary_garage_door) == "opening"
+            )
+        return False
 
     @property
     def is_secure_or_quiet(self) -> bool:
@@ -178,10 +192,21 @@ class HouseSnapshot:
         guest = normalize_state(self.guest_mode) or "unknown"
         party = normalize_state(self.party_mode) or "unknown"
         garage = normalize_state(self.garage_door) or "unknown"
-        return (
-            f"alarm={alarm}; occupied={occ}; quiet_hours={quiet}; "
-            f"guest_mode={guest}; party_mode={party}; garage_door={garage}"
-        )
+        parts = [
+            f"alarm={alarm}",
+            f"occupied={occ}",
+            f"quiet_hours={quiet}",
+            f"guest_mode={guest}",
+            f"party_mode={party}",
+            f"garage_door={garage}",
+        ]
+        if self.secondary_garage_door is not None:
+            parts.append(
+                f"secondary_garage_door={normalize_state(self.secondary_garage_door) or 'unknown'}"
+            )
+        if self.front_gate is not None:
+            parts.append(f"front_gate={normalize_state(self.front_gate) or 'unknown'}")
+        return "; ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -358,7 +383,15 @@ def evaluate_review(
         f"{proxy_base}/{event.event_id}/clip.mp4" if (proxy_base and event.event_id) else None
     )
     display = cam.display_name
-    tag = f"perimeter-rev-{event.review_id}"
+    tag = (
+        f"perimeter-person-{event.event_id}"
+        if (event.threat_level == 1 and event.event_id)
+        else (
+            f"perimeter-critical-{event.event_id or event.review_id}"
+            if event.threat_level >= 2
+            else f"perimeter-rev-{event.review_id}"
+        )
+    )
     actions: list[PolicyAction] = []
 
     if event.threat_level <= 0:

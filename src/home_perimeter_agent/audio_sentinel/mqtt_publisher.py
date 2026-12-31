@@ -20,11 +20,13 @@ class AudioMqttPublisher:
         mqtt_prefix: str = "perimeter/audio",
         discovery_prefix: str = "homeassistant",
         model_id: str = "OpenAI-compatible STT",
+        availability_topic: str = "perimeter/status",
     ) -> None:
         self._publish = publish_fn
         self._mqtt_prefix = mqtt_prefix.strip().rstrip("/")
         self._discovery_prefix = discovery_prefix.strip().rstrip("/")
         self._model_id = model_id.strip() or "OpenAI-compatible STT"
+        self._availability_topic = availability_topic.strip()
 
     def state_topic(self, camera: str) -> str:
         return f"{self._mqtt_prefix}/{camera}"
@@ -36,20 +38,24 @@ class AudioMqttPublisher:
         if not self._discovery_prefix:
             return
         topic = self.discovery_topic(camera)
-        payload = {
+        payload: dict[str, Any] = {
             "name": f"{display_name} Audio Transcript",
             "unique_id": f"home_perimeter_agent_{camera}_audio_transcript",
             "state_topic": self.state_topic(camera),
-            "value_template": "{{ value_json.transcript }}",
+            "value_template": "{{ value_json.transcript | truncate(250, true, '...') }}",
             "json_attributes_topic": self.state_topic(camera),
             "icon": "mdi:microphone-message",
             "device": {
-                "identifiers": [f"home_perimeter_agent_{camera}"],
+                "identifiers": [f"home_perimeter_agent_audio_{camera}"],
                 "name": f"Perimeter Audio ({display_name})",
                 "manufacturer": "home-perimeter-agent",
                 "model": f"Silero VAD v5 + {self._model_id}",
             },
         }
+        if self._availability_topic:
+            payload["availability_topic"] = self._availability_topic
+            payload["payload_available"] = "online"
+            payload["payload_not_available"] = "offline"
         self._publish(topic, json.dumps(payload), retain=True, qos=1)
         LOGGER.debug("Published HA MQTT Discovery for camera=%s", camera)
 

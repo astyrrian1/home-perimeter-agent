@@ -18,6 +18,7 @@ INVALID_STATES = frozenset({"", "unknown", "unavailable", "none"})
 ARMED_SECURE_STATES = frozenset({"armed_away", "armed_night", "armed_vacation"})
 
 StateChangeCallback = Callable[[str, str | None, str | None], Awaitable[None]]
+HydratedCallback = Callable[[], Awaitable[None]]
 
 
 def normalize_state(raw: str | None) -> str | None:
@@ -105,6 +106,7 @@ class HomeAssistantClient:
         *,
         watched_entities: Iterable[str] = (),
         on_state_change: StateChangeCallback | None = None,
+        on_hydrated: HydratedCallback | None = None,
         timeout_seconds: float = 10.0,
         reconnect_initial_seconds: float = 1.0,
         reconnect_max_seconds: float = 60.0,
@@ -116,6 +118,8 @@ class HomeAssistantClient:
         self._token = token.strip()
         self._store = EntityStateStore(watched=frozenset(watched_entities))
         self._on_state_change = on_state_change
+        self._on_hydrated = on_hydrated
+        self._hydration_tasks: set[asyncio.Task[None]] = set()
         self._timeout = httpx.Timeout(timeout_seconds)
         self._reconnect_initial = reconnect_initial_seconds
         self._reconnect_max = reconnect_max_seconds
@@ -175,7 +179,34 @@ class HomeAssistantClient:
             )
         return self._client
 
+    async def _cancel_hydration_tasks(self) -> None:
+        tasks = list(self._hydration_tasks)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._hydration_tasks.clear()
+
+    def _on_hydration_task_done(self, task: asyncio.Task[None]) -> None:
+        self._hydration_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                LOGGER.error("HA on_hydrated callback failed", exc_info=exc)
+
+    async def _run_on_hydrated(self) -> None:
+        assert self._on_hydrated is not None
+        try:
+            await self._on_hydrated()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("HA on_hydrated callback failed")
+
     async def aclose(self) -> None:
+        await self._cancel_hydration_tasks()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -236,6 +267,7 @@ class HomeAssistantClient:
                     backoff = min(backoff * 2.0, self._reconnect_max)
         finally:
             self._mark_disconnected()
+            await self._cancel_hydration_tasks()
             dispatch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await dispatch_task
@@ -244,11 +276,11 @@ class HomeAssistantClient:
         async with websockets.connect(
             self._ws_url, ping_interval=30, ping_timeout=10, max_size=16 * 1024 * 1024
         ) as ws:
-            hello = json.loads(await ws.recv())
+            hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
             if hello.get("type") != "auth_required":
                 raise RuntimeError(f"Unexpected HA WS greeting: {hello.get('type')}")
             await ws.send(json.dumps({"type": "auth", "access_token": self._token}))
-            auth_reply = json.loads(await ws.recv())
+            auth_reply = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
             if auth_reply.get("type") != "auth_ok":
                 raise RuntimeError(f"HA WS auth failed: {auth_reply}")
 
@@ -256,8 +288,7 @@ class HomeAssistantClient:
             self._connected = True
             self._hydrated = False
 
-            states_id = self._next_id()
-            await ws.send(json.dumps({"id": states_id, "type": "get_states"}))
+            # Subscribe BEFORE get_states so events during hydration are never missed.
             sub_id = self._next_id()
             await ws.send(
                 json.dumps(
@@ -268,6 +299,8 @@ class HomeAssistantClient:
                     }
                 )
             )
+            states_id = self._next_id()
+            await ws.send(json.dumps({"id": states_id, "type": "get_states"}))
 
             while not stop_event.is_set():
                 try:
@@ -309,15 +342,20 @@ class HomeAssistantClient:
     ) -> None:
         mtype = msg.get("type")
         if mtype == "result" and states_req_id is not None and msg.get("id") == states_req_id:
-            if msg.get("success") and isinstance(msg.get("result"), list):
-                for item in msg["result"]:
-                    if isinstance(item, dict) and "entity_id" in item:
-                        self._store.update(str(item["entity_id"]), item.get("state"))
-                self._hydrated = True
-                LOGGER.info(
-                    "HA state mirror hydrated (%d watched entities)",
-                    len(self._store.states),
-                )
+            if not msg.get("success") or not isinstance(msg.get("result"), list):
+                raise RuntimeError(f"HA get_states failed: {msg.get('error')}")
+            for item in msg["result"]:
+                if isinstance(item, dict) and "entity_id" in item:
+                    self._store.update(str(item["entity_id"]), item.get("state"))
+            self._hydrated = True
+            LOGGER.info(
+                "HA state mirror hydrated (%d watched entities)",
+                len(self._store.states),
+            )
+            if self._on_hydrated is not None:
+                task = asyncio.create_task(self._run_on_hydrated())
+                self._hydration_tasks.add(task)
+                task.add_done_callback(self._on_hydration_task_done)
             return
 
         if mtype == "event":

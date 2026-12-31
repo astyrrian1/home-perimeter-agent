@@ -162,7 +162,7 @@ async def test_lpr_vlm_client_reads_plate_and_redacts_info_logs(
         body = json.loads(request.content.decode())
         assert body["reasoning_effort"] == "none"
         assert body["chat_template_kwargs"] == {"enable_thinking": False}
-        assert body["max_tokens"] == 32
+        assert body["max_tokens"] == 64
         return httpx.Response(
             200,
             json={
@@ -819,14 +819,16 @@ async def test_lpr_vlm_post_lock_fresh_checks_backoff_stop_and_status_errors() -
         retry_backoff_seconds=0.05,
     )
 
-    # 1. Queued task sees busy=False pre-lock, busy=True on fresh post-lock check -> zero HTTP calls
-    http_calls = 0
+    # 1. Pre-lock busy=False allows snapshot pre-fetch outside the lock; fresh post-lock busy=True prevents VLM POST
+    vlm_post_calls = 0
+    snapshot_get_calls = 0
 
     def ok_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal http_calls
-        http_calls += 1
+        nonlocal vlm_post_calls, snapshot_get_calls
         if request.url.path == "/api/frame.jpeg":
+            snapshot_get_calls += 1
             return httpx.Response(200, content=snap_jpg)
+        vlm_post_calls += 1
         return httpx.Response(
             200,
             json={"choices": [{"message": {"content": '{"plate": "ABC1234", "confidence": 0.9}'}}]},
@@ -860,7 +862,8 @@ async def test_lpr_vlm_post_lock_fresh_checks_backoff_stop_and_status_errors() -
     assert res_post is None
     assert pre_calls == 1
     assert fresh_calls == 1
-    assert http_calls == 0
+    assert snapshot_get_calls == 1
+    assert vlm_post_calls == 0
     await post_lock_client.aclose()
 
     # 2. Uncached fresh check runs pre-retry after fast failure and aborts retry when busy
