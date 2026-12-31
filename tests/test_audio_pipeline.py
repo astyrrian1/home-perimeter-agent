@@ -147,10 +147,18 @@ def test_silero_vad_v5_onnx_loads_and_scores_silence() -> None:
         ("hello", False, "hello"),
         ("uh um hmm", False, "uh um hmm"),
         ("a I", False, "a I"),
+        ("I just.", False, "I just."),
+        ("it is.", False, "it is."),
+        ("to the", False, "to the"),
+        ("a car", False, "a car"),
+        ("I am", False, "I am"),
+        ("that is", False, "that is"),
         ("<|nospeech|> yeah", False, "yeah"),
         ("check that gate", True, "check that gate"),
         ("<|en|> I'm here.", True, "I'm here."),
+        ("Yes, sir.", True, "Yes, sir."),
         ("who is there", True, "who is there"),
+        ("have a great day.", True, "have a great day."),
         ("call 911", True, "call 911"),
     ],
 )
@@ -162,6 +170,13 @@ def test_granite_token_stripping_and_word_gate(
     assert clean_stt_transcript(raw) == expected_clean
     accepted, _, _ = passes_word_gate(raw, min_words=2)
     assert accepted is expected_accepted
+
+
+def test_word_gate_respects_min_chars_override() -> None:
+    assert passes_word_gate("Yes, sir.", min_words=2, min_chars=6)[0] is True
+    assert passes_word_gate("Yes, sir.", min_words=2, min_chars=8)[0] is False
+    assert passes_word_gate("call 911", min_words=2, min_chars=7)[0] is True
+    assert passes_word_gate("call 911", min_words=2, min_chars=8)[0] is False
 
 
 async def test_granite_stt_client_and_doorbell_yield() -> None:
@@ -216,6 +231,7 @@ def test_audio_mqtt_publisher_discovery_and_event() -> None:
             duration_ms=1500,
             vad_peak=0.89,
             timestamp_iso="2026-12-30T02:14:00+00:00",
+            speech_ms=640,
         )
     )
     assert len(published) == 2
@@ -227,6 +243,7 @@ def test_audio_mqtt_publisher_discovery_and_event() -> None:
     assert published[1][2] is True
     body = json.loads(published[1][1])
     assert body["transcript"] == "check that gate"
+    assert body["speech_ms"] == 640
 
     publisher.publish_idle("backyard")
     assert len(published) == 3
@@ -484,7 +501,9 @@ async def test_stt_fresh_duplex_check_stale_retry_and_metrics_observability() ->
         camera="garage",
         cam_cfg=CameraConfig(
             display_name="Driveway",
-            audio=CameraAudioConfig(enabled=True, always_on=True, rtsp_url="rtsp://198.51.100.10/a"),
+            audio=CameraAudioConfig(
+                enabled=True, always_on=True, rtsp_url="rtsp://198.51.100.10/a"
+            ),
         ),
         audio_cfg=AudioSentinelConfig(),
         vad_gate=ZeroVad(),
@@ -699,6 +718,7 @@ async def test_stream_worker_logs_redact_raw_transcript(
 
     assert len(anomalies) == 1
     assert anomalies[0].transcript == secret_phrase
+    assert anomalies[0].speech_ms == 512
     combined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
     assert secret_phrase not in combined_logs
     assert "red shed" not in combined_logs
@@ -788,7 +808,9 @@ async def test_stream_worker_batched_offset_buffer_and_stt_metrics() -> None:
     await worker.process_pcm16_chunk(half)
     assert vad.calls == 0
     assert worker._frame_offset == 0
-    assert bytes(worker._frame_buf) == worker._hpf.process_pcm16(b"") or len(worker._frame_buf) == len(half)
+    assert bytes(worker._frame_buf) == worker._hpf.process_pcm16(b"") or len(
+        worker._frame_buf
+    ) == len(half)
     for _ in range(4):
         await worker.process_pcm16_chunk(quad)
     # 16 full windows processed; compaction threshold (16 * SILERO_WINDOW_BYTES) cleared prefix

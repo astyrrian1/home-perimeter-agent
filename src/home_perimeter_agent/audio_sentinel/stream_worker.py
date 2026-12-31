@@ -164,9 +164,7 @@ class CameraAudioStreamWorker:
                 elif self._stt_task is not None and not self._stt_task.done():
                     LOGGER.debug("[audio:%s] skipping overlapping segment (STT busy)", self.camera)
                 elif time.monotonic() < self._stt_reject_cooldown_until:
-                    LOGGER.debug(
-                        "[audio:%s] skipping segment during reject cooldown", self.camera
-                    )
+                    LOGGER.debug("[audio:%s] skipping segment during reject cooldown", self.camera)
                 else:
                     self._stt_task = asyncio.create_task(self._handle_segment(segment))
                     self._stt_task.add_done_callback(self._on_stt_task_done)
@@ -217,6 +215,7 @@ class CameraAudioStreamWorker:
             vad_peak=segment.vad_peak,
             timestamp_iso=datetime.now(UTC).isoformat(),
             snapshot_url=self.cam_cfg.audio.snapshot_url,
+            speech_ms=segment.speech_ms,
         )
         LOGGER.info(
             "[audio:%s] anomaly accepted (%.1f ms STT, %dms clip, word_count=%d, char_len=%d)",

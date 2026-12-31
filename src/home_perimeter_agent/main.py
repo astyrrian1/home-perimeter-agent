@@ -211,9 +211,7 @@ class AgentMetrics:
     def record_suppressed(self, reason: str) -> None:
         self.actions_suppressed += 1
         key = (reason or "unknown").strip() or "unknown"
-        self.actions_suppressed_by_reason[key] = (
-            self.actions_suppressed_by_reason.get(key, 0) + 1
-        )
+        self.actions_suppressed_by_reason[key] = self.actions_suppressed_by_reason.get(key, 0) + 1
 
     def record_lpr_retry(self) -> None:
         self.lpr_vlm_retries += 1
@@ -504,7 +502,9 @@ class PerimeterSupervisor:
         self._vehicle_id_last_run: dict[str, float] = {}
         self._vehicle_start_centers: dict[str, tuple[float, float]] = {}
         self._vehicle_max_area: dict[str, float] = {}
-        self._vehicle_plate_box: dict[str, tuple[tuple[float, float, float, float], float | None]] = {}
+        self._vehicle_plate_box: dict[
+            str, tuple[tuple[float, float, float, float], float | None]
+        ] = {}
         self._seen_retained_topics: set[str] = set()
         self._idle_seed_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -539,7 +539,19 @@ class PerimeterSupervisor:
         else:
             self.state_backend = self.ha_client
 
-        self.notifier = PerimeterNotifier(self.ha_client, cfg.notifications)
+        self.notifier = PerimeterNotifier(
+            self.ha_client,
+            cfg.notifications,
+            signal_api_url=(
+                settings.signal_api_url.strip() or cfg.notifications.signal_api_url.strip()
+            ),
+            signal_number=settings.signal_number.get_secret_value().strip(),
+            signal_recipients=[
+                r.strip()
+                for r in settings.signal_recipients.get_secret_value().split(",")
+                if r.strip()
+            ],
+        )
         self.action_sink: ActionSink = _build_action_sink(
             settings,
             cfg,
@@ -575,6 +587,7 @@ class PerimeterSupervisor:
             model_id=cfg.stt.model_id,
             timeout_seconds=cfg.stt.timeout_seconds,
             min_words=cfg.stt.min_words,
+            min_chars=cfg.stt.min_chars,
             doorbell_busy_check=self.voice_client.is_duplex_active,
             doorbell_busy_fresh_check=lambda: self.voice_client.is_duplex_active(use_cache=False),
         )
@@ -844,11 +857,7 @@ class PerimeterSupervisor:
                 door_state = (
                     "open"
                     if snap.is_garage_door_open
-                    else (
-                        new_state
-                        if entity_id in garage_entities
-                        else snap.garage_door
-                    )
+                    else (new_state if entity_id in garage_entities else snap.garage_door)
                 )
                 decision = evaluate_garage_door_change(
                     door_state,
@@ -1139,7 +1148,10 @@ class PerimeterSupervisor:
             if event.event_type == "end":
                 self._vehicle_max_area.pop(event.event_id, None)
             else:
-                if len(self._vehicle_max_area) >= 256 and event.event_id not in self._vehicle_max_area:
+                if (
+                    len(self._vehicle_max_area) >= 256
+                    and event.event_id not in self._vehicle_max_area
+                ):
                     self._vehicle_max_area.pop(next(iter(self._vehicle_max_area)))
                 self._vehicle_max_area[event.event_id] = best
             return best
@@ -1154,15 +1166,16 @@ class PerimeterSupervisor:
         cur_score = event.license_plate_box_score
         prev = self._vehicle_plate_box.get(event.event_id)
         best = prev
-        if cur_box is not None and (
-            prev is None or (cur_score or 0.0) >= (prev[1] or 0.0)
-        ):
+        if cur_box is not None and (prev is None or (cur_score or 0.0) >= (prev[1] or 0.0)):
             best = (cur_box, cur_score)
         if event.event_type == "end":
             self._vehicle_plate_box.pop(event.event_id, None)
             return best
         if best is not None:
-            if len(self._vehicle_plate_box) >= 256 and event.event_id not in self._vehicle_plate_box:
+            if (
+                len(self._vehicle_plate_box) >= 256
+                and event.event_id not in self._vehicle_plate_box
+            ):
                 self._vehicle_plate_box.pop(next(iter(self._vehicle_plate_box)))
             self._vehicle_plate_box[event.event_id] = best
         return best
@@ -1656,17 +1669,20 @@ class PerimeterSupervisor:
         self.metrics.audio_anomalies += 1
         self._seen_retained_topics.add(self.audio_publisher.state_topic(event.camera))
         self.audio_publisher.publish_anomaly(event)
+        audio_data: dict[str, Any] = {
+            "transcript": event.transcript,
+            "duration_ms": event.duration_ms,
+            "vad_peak": event.vad_peak,
+            "snapshot_url": event.snapshot_url,
+        }
+        if event.speech_ms is not None:
+            audio_data["speech_ms"] = event.speech_ms
         self.activity_publisher.publish_event(
             "audio",
             "transcript",
             camera=event.camera,
             severity="info",
-            data={
-                "transcript": event.transcript,
-                "duration_ms": event.duration_ms,
-                "vad_peak": event.vad_peak,
-                "snapshot_url": event.snapshot_url,
-            },
+            data=audio_data,
         )
         decision = evaluate_audio_anomaly(event, snap, self.cfg, templates=self.templates)
         if decision.suppressed:
@@ -1913,6 +1929,8 @@ def run_config_check(settings: Settings | None = None) -> int:
                 cfg_settings.lighting_webhook_token.get_secret_value(),
                 cfg_settings.voice_webhook_token.get_secret_value(),
                 cfg_settings.snapshot_auth_token.get_secret_value(),
+                cfg_settings.signal_number.get_secret_value(),
+                cfg_settings.signal_recipients.get_secret_value(),
             ):
                 if secret:
                     err_msg = err_msg.replace(secret, "***REDACTED***")
@@ -1943,6 +1961,12 @@ def run_config_check(settings: Settings | None = None) -> int:
         ),
         "voice_webhook_token": _redact_secret(cfg_settings.voice_webhook_token.get_secret_value()),
         "snapshot_auth_token": _redact_secret(cfg_settings.snapshot_auth_token.get_secret_value()),
+        "signal_api_url": (
+            cfg_settings.signal_api_url.strip()
+            or perimeter_cfg.notifications.signal_api_url.strip()
+        ),
+        "signal_number": _redact_secret(cfg_settings.signal_number.get_secret_value()),
+        "signal_recipients": _redact_secret(cfg_settings.signal_recipients.get_secret_value()),
         "cameras": sorted(perimeter_cfg.cameras.keys()),
         "watched_entities_count": len(perimeter_cfg.house.watched_entities()),
         "templates_loaded": templates_path is not None,

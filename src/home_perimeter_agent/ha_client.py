@@ -404,6 +404,38 @@ class HomeAssistantClient:
             )
         resp.raise_for_status()
 
+    async def fetch_bytes(
+        self,
+        path: str,
+        *,
+        timeout_seconds: float = 5.0,
+        max_bytes: int = 5 * 1024 * 1024,
+    ) -> tuple[bytes, str]:
+        """Fetch raw bytes from an authenticated relative Home Assistant API path."""
+        if not self._base_url or not self._token:
+            raise RuntimeError("HA_URL/HA_TOKEN unset")
+        if not path.startswith("/"):
+            raise ValueError("HA fetch_bytes path must start with '/'")
+        client = self._get_client()
+        timeout = httpx.Timeout(timeout_seconds)
+        try:
+            resp = await client.get(path, timeout=timeout)
+        except httpx.RemoteProtocolError as exc:
+            LOGGER.debug("Retrying HA GET %s after stale keepalive error: %s", path, exc)
+            resp = await client.get(path, timeout=timeout)
+        resp.raise_for_status()
+        content_len_hdr = resp.headers.get("content-length")
+        if (
+            content_len_hdr
+            and content_len_hdr.strip().isdigit()
+            and int(content_len_hdr) > max_bytes
+        ):
+            raise ValueError(f"HA response exceeds max_bytes ({max_bytes})")
+        data = resp.content
+        if len(data) > max_bytes:
+            raise ValueError(f"HA response exceeds max_bytes ({max_bytes})")
+        return data, resp.headers.get("content-type", "")
+
     async def send_notification(
         self,
         service_name: str,

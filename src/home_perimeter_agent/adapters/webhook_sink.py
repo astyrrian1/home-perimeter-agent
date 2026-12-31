@@ -56,7 +56,7 @@ class HomeAssistantActionSink:
             await self._ha.turn_on_switch(action.warm_leds_switch)
 
     async def aclose(self) -> None:
-        return None
+        await self._notifier.aclose()
 
 
 class LogActionSink:

@@ -250,6 +250,7 @@ class AudioAnomalyEvent:
     vad_peak: float
     timestamp_iso: str
     snapshot_url: str | None = None
+    speech_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -739,12 +740,12 @@ def evaluate_audio_anomaly(
         return PolicyDecision(reason="outside_audio_active_window", suppressed=True)
 
     actions: list[PolicyAction] = []
-    if snapshot.toggles.can_notify():
+    if snapshot.toggles.can_notify() and snapshot.is_secure_or_quiet:
         actions.append(
             NotifyAction(
                 tag=f"perimeter-audio-{event.camera}",
-                title=f"[{cam.display_name} {tpl.audio_alert_title_prefix}]",
-                message=f"Heard: '{event.transcript}' ({event.duration_ms} ms)",
+                title=f"{cam.display_name} {tpl.audio_alert_title_prefix}",
+                message=f'Heard: "{event.transcript}"',
                 priority="high",
                 channels=("mobile", "signal"),
                 camera=event.camera,
@@ -764,5 +765,10 @@ def evaluate_audio_anomaly(
             )
         )
     if not actions:
-        return PolicyDecision(reason="audio_downstream_toggles_off", suppressed=True)
+        reason = (
+            "audio_notify_outside_secure_or_quiet"
+            if not snapshot.is_secure_or_quiet
+            else "audio_downstream_toggles_off"
+        )
+        return PolicyDecision(reason=reason, suppressed=True)
     return PolicyDecision(actions=tuple(actions), reason="audio_anomaly_alert")

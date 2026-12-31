@@ -91,6 +91,10 @@ class NotificationsConfig(BaseModel):
     webhook_url: str = ""
     mobile_service: str = "notify.mobile_app_resident"
     signal_service: str | None = "notify.secondary_alert"
+    signal_api_url: str = ""
+    signal_attach_snapshots: bool = True
+    signal_snapshot_timeout_seconds: float = Field(default=5.0, gt=0.0, le=30.0)
+    signal_max_attachment_bytes: int = Field(default=5 * 1024 * 1024, ge=65536, le=20 * 1024 * 1024)
     frigate_proxy_base: str = "/api/frigate/notifications"
     dedupe_window_seconds: float = Field(default=120.0, ge=0.0)
     include_package_l0_cameras: list[str] = Field(default_factory=list)
@@ -110,6 +114,7 @@ class SttConfig(BaseModel):
     model_id: str = "ibm-granite/granite-speech-5.0-470m-turboctc"
     timeout_seconds: float = Field(default=10.0, gt=0.0)
     min_words: int = Field(default=2, ge=1)
+    min_chars: int = Field(default=6, ge=1)
 
 
 class AudioSentinelConfig(BaseModel):
@@ -364,6 +369,9 @@ class Settings(BaseSettings):
     lighting_webhook_token: SecretStr = SecretStr("")
     voice_webhook_token: SecretStr = SecretStr("")
     snapshot_auth_token: SecretStr = SecretStr("")
+    signal_api_url: str = ""
+    signal_number: SecretStr = SecretStr("")
+    signal_recipients: SecretStr = SecretStr("")
 
     @field_validator("overlay_dir", mode="before")
     @classmethod

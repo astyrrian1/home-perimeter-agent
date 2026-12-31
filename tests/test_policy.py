@@ -519,7 +519,193 @@ async def test_notifier_dedupes_and_formats_urls(cfg: PerimeterConfig) -> None:
     assert calls[0][0] == "notify.mobile_app_resident"
     assert calls[0][3] is not None
     assert calls[0][3]["image"] == "/api/frigate/notifications/evt-123/snapshot.jpg"
-    assert "Clip: /api/frigate/notifications/evt-123/clip.mp4" in calls[1][2]
+    # Relative /api/... paths must never appear as broken text in Signal.
+    assert "Snapshot:" not in calls[1][2]
+    assert "Clip:" not in calls[1][2]
+    assert "/api/" not in calls[1][2]
+
+    # Absolute HTTP(S) URLs are preserved in Signal text when no attachment was sent.
+    abs_action = NotifyAction(
+        tag="perimeter-rev-abs",
+        title="Driveway Alert",
+        message="Checking handles",
+        priority="high",
+        channels=("signal",),
+        camera="garage",
+        event_id="evt-abs",
+        snapshot_url="https://example.invalid/evt-abs/snapshot.jpg",
+        clip_url="https://example.invalid/evt-abs/clip.mp4",
+    )
+    abs_msg = notifier.build_signal_message(abs_action, snapshot_attached=False)
+    assert "Snapshot: https://example.invalid/evt-abs/snapshot.jpg" in abs_msg
+    assert "Clip: https://example.invalid/evt-abs/clip.mp4" in abs_msg
+    abs_msg_attached = notifier.build_signal_message(abs_action, snapshot_attached=True)
+    assert "Snapshot:" not in abs_msg_attached
+    assert "Clip: https://example.invalid/evt-abs/clip.mp4" in abs_msg_attached
+    await notifier.aclose()
+
+
+async def test_notifier_signal_direct_attachment_and_fallbacks(cfg: PerimeterConfig) -> None:
+    import base64
+    import json
+
+    fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 32
+    ha_notify_calls: list[tuple[str, str, str]] = []
+    fetched_paths: list[str] = []
+    signal_payloads: list[dict[str, object]] = []
+    fail_signal_post = False
+    ha_fetch_mode = "jpeg"
+
+    class FakeHA:
+        async def send_notification(
+            self,
+            service_name: str,
+            *,
+            title: str,
+            message: str,
+            data: dict[str, object] | None = None,
+        ) -> None:
+            del data
+            ha_notify_calls.append((service_name, title, message))
+
+        async def fetch_bytes(
+            self,
+            path: str,
+            *,
+            timeout_seconds: float = 5.0,
+            max_bytes: int = 5 * 1024 * 1024,
+        ) -> tuple[bytes, str]:
+            del timeout_seconds, max_bytes
+            fetched_paths.append(path)
+            if ha_fetch_mode == "error":
+                raise RuntimeError("ha snapshot timeout")
+            if ha_fetch_mode == "html":
+                return b"<html>not an image</html>", "text/html"
+            if ha_fetch_mode == "oversized":
+                raise ValueError("HA response exceeds max_bytes")
+            return fake_jpeg, "image/jpeg"
+
+    def signal_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v2/send"
+        assert "authorization" not in request.headers
+        body = json.loads(request.content.decode("utf-8"))
+        signal_payloads.append(body)
+        if fail_signal_post:
+            return httpx.Response(503, text="signal-api unavailable")
+        return httpx.Response(201, json={"timestamp": "1"})
+
+    notifier = PerimeterNotifier(
+        FakeHA(),  # type: ignore[arg-type]
+        cfg.notifications,
+        signal_api_url="http://192.0.2.30:8080",
+        signal_number="+15555550100",
+        signal_recipients=["group.test-id"],
+        signal_transport=httpx.MockTransport(signal_handler),
+    )
+
+    # 1. Valid JPEG snapshot fetched via HA auth -> base64_attachments + clean text.
+    action = NotifyAction(
+        tag="perimeter-audio-backyard",
+        title="Backyard Audio Alert",
+        message='Heard: "check that gate"',
+        priority="high",
+        channels=("signal",),
+        camera="backyard",
+        snapshot_url="/api/camera_proxy/camera.backyard",
+    )
+    assert await notifier.dispatch(action) is True
+    assert fetched_paths == ["/api/camera_proxy/camera.backyard"]
+    assert len(signal_payloads) == 1
+    assert signal_payloads[0]["number"] == "+15555550100"
+    assert signal_payloads[0]["recipients"] == ["group.test-id"]
+    assert signal_payloads[0]["message"] == 'Backyard Audio Alert\nHeard: "check that gate"'
+    attachments = signal_payloads[0]["base64_attachments"]
+    assert isinstance(attachments, list)
+    assert len(attachments) == 1
+    expected_b64 = base64.b64encode(fake_jpeg).decode("ascii")
+    assert attachments[0] == f"data:image/jpeg;filename=snapshot.jpg;base64,{expected_b64}"
+    assert ha_notify_calls == []
+
+    # 2. Fetch error, non-image, and oversized responses degrade cleanly to text-only Signal.
+    for idx, mode in enumerate(("error", "html", "oversized")):
+        ha_fetch_mode = mode
+        err_action = NotifyAction(
+            tag=f"perimeter-audio-fallback-{idx}",
+            title="Backyard Audio Alert",
+            message='Heard: "hello neighbor"',
+            priority="high",
+            channels=("signal",),
+            camera="backyard",
+            snapshot_url="/api/camera_proxy/camera.backyard",
+        )
+        assert await notifier.dispatch(err_action) is True
+        sent = signal_payloads[-1]
+        assert "base64_attachments" not in sent
+        assert "/api/" not in str(sent["message"])
+        assert ha_notify_calls == []
+
+    # 3. Direct signal-api failure falls back to HA notify.signal without relative paths.
+    ha_fetch_mode = "jpeg"
+    fail_signal_post = True
+    fb_action = NotifyAction(
+        tag="perimeter-audio-ha-fallback",
+        title="Backyard Audio Alert",
+        message='Heard: "who is there"',
+        priority="high",
+        channels=("signal",),
+        camera="backyard",
+        snapshot_url="/api/camera_proxy/camera.backyard",
+    )
+    assert await notifier.dispatch(fb_action) is True
+    assert len(ha_notify_calls) == 1
+    assert ha_notify_calls[0][0] == "notify.secondary_alert"
+    assert "/api/" not in ha_notify_calls[0][2]
+    assert ha_notify_calls[0][2] == 'Backyard Audio Alert\nHeard: "who is there"'
+    await notifier.aclose()
+
+
+async def test_notifier_absolute_snapshot_fetch_does_not_leak_ha_auth(
+    cfg: PerimeterConfig,
+) -> None:
+    import json
+
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    seen_auth_headers: list[str | None] = []
+    sent_payloads: list[dict[str, object]] = []
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/snap.png":
+            seen_auth_headers.append(request.headers.get("authorization"))
+            return httpx.Response(200, content=fake_png, headers={"content-type": "image/png"})
+        sent_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(201, json={"timestamp": "2"})
+
+    ha_client = HomeAssistantClient("http://192.0.2.10:8123", "secret-ha-token")
+    notifier = PerimeterNotifier(
+        ha_client,
+        cfg.notifications,
+        signal_api_url="http://192.0.2.30:8080",
+        signal_number="+15555550100",
+        signal_recipients=["group.test-id"],
+        signal_transport=httpx.MockTransport(transport_handler),
+    )
+    action = NotifyAction(
+        tag="perimeter-abs-snap",
+        title="Driveway Alert",
+        message="Motion detected",
+        priority="high",
+        channels=("signal",),
+        camera="garage",
+        snapshot_url="http://192.0.2.50/snap.png",
+    )
+    assert await notifier.dispatch(action) is True
+    assert seen_auth_headers == [None]
+    assert len(sent_payloads) == 1
+    att = sent_payloads[0]["base64_attachments"]
+    assert isinstance(att, list)
+    assert str(att[0]).startswith("data:image/png;filename=snapshot.png;base64,")
+    await notifier.aclose()
+    await ha_client.aclose()
 
 
 def test_review_empty_zones_fails_closed_and_end_ignored(cfg: PerimeterConfig) -> None:
@@ -599,7 +785,9 @@ async def test_supervisor_audio_anomaly_off_state_suppresses_mqtt_publish(
 ) -> None:
     published: list[tuple[str, str]] = []
     supervisor = PerimeterSupervisor(Settings(ha_url="", mqtt_host=""), cfg)
-    supervisor.mqtt.publish = lambda topic, payload, **_kw: published.append((topic, payload))  # type: ignore[method-assign]
+    supervisor.audio_publisher._publish = lambda topic, payload, **_kw: published.append(
+        (topic, payload)
+    )
 
     # Toggles OFF (default empty store) -> zero MQTT publishes, zero anomaly count
     event = AudioAnomalyEvent(
@@ -890,13 +1078,12 @@ def _always_on_backyard_cfg(cfg: PerimeterConfig) -> PerimeterConfig:
     ("alarm_state", "quiet_hours"),
     [
         ("disarmed", "off"),
-        ("armed_away", "off"),
         ("disarmed", None),
         ("disarmed", "unknown"),
         ("disarmed", "unavailable"),
     ],
 )
-def test_always_on_audio_anomaly_never_triggers_lights_outside_quiet_hours(
+def test_always_on_audio_anomaly_suppresses_notify_and_lights_outside_secure_or_quiet(
     cfg: PerimeterConfig, alarm_state: str, quiet_hours: str | None
 ) -> None:
     test_cfg = _always_on_backyard_cfg(cfg)
@@ -909,7 +1096,28 @@ def test_always_on_audio_anomaly_never_triggers_lights_outside_quiet_hours(
         timestamp_iso="2026-12-30T16:00:00+00:00",
     )
     decision = evaluate_audio_anomaly(event, snap, test_cfg)
-    assert any(isinstance(a, NotifyAction) for a in decision.actions)
+    assert decision.suppressed is True
+    assert decision.reason == "audio_notify_outside_secure_or_quiet"
+    assert decision.actions == ()
+
+
+def test_always_on_audio_anomaly_notifies_when_armed_even_outside_quiet_hours(
+    cfg: PerimeterConfig,
+) -> None:
+    test_cfg = _always_on_backyard_cfg(cfg)
+    snap = _daytime_clear_snapshot(alarm_state="armed_away", quiet_hours="off")
+    event = AudioAnomalyEvent(
+        camera="backyard",
+        transcript="check the side gate",
+        duration_ms=1400,
+        vad_peak=0.9,
+        timestamp_iso="2026-12-30T16:00:00+00:00",
+    )
+    decision = evaluate_audio_anomaly(event, snap, test_cfg)
+    notifs = [a for a in decision.actions if isinstance(a, NotifyAction)]
+    assert len(notifs) == 1
+    assert notifs[0].title == "Backyard Audio Alert"
+    assert notifs[0].message == 'Heard: "check the side gate"'
     assert not any(isinstance(a, LightAction) for a in decision.actions)
 
 
@@ -926,8 +1134,64 @@ def test_always_on_audio_anomaly_triggers_notify_and_light_during_quiet_hours(
         timestamp_iso="2026-12-30T03:00:00+00:00",
     )
     decision = evaluate_audio_anomaly(event, snap, test_cfg)
-    assert any(isinstance(a, NotifyAction) for a in decision.actions)
+    notifs = [a for a in decision.actions if isinstance(a, NotifyAction)]
+    assert len(notifs) == 1
+    assert notifs[0].title == "Backyard Audio Alert"
+    assert notifs[0].message == 'Heard: "check the side gate"'
     assert any(isinstance(a, LightAction) for a in decision.actions)
+
+
+async def test_supervisor_always_on_daytime_audio_publishes_mqtt_but_suppresses_notify(
+    cfg: PerimeterConfig,
+) -> None:
+    test_cfg = _always_on_backyard_cfg(cfg)
+    published: list[tuple[str, str]] = []
+    notified: list[NotifyAction] = []
+    supervisor = PerimeterSupervisor(Settings(_env_file=None, ha_url="", mqtt_host=""), test_cfg)  # type: ignore[call-arg]
+    supervisor.audio_publisher._publish = lambda topic, payload, **_kw: published.append(
+        (topic, payload)
+    )
+
+    async def fake_duplex() -> bool:
+        return False
+
+    async def fake_notify(action: NotifyAction) -> bool:
+        notified.append(action)
+        return True
+
+    supervisor.voice_client.is_duplex_active = fake_duplex  # type: ignore[method-assign]
+    supervisor.action_sink.notify = fake_notify  # type: ignore[method-assign]
+    supervisor.ha_client._hydrated = True
+    supervisor.ha_client.store.update(test_cfg.house.alarm_entity, "disarmed")
+    supervisor.ha_client.store.update(test_cfg.house.quiet_hours_entity, "off")
+    supervisor.ha_client.store.update(test_cfg.house.toggles.audio_sentinel_enabled, "on")
+    supervisor.ha_client.store.update(test_cfg.house.toggles.notifications_enabled, "on")
+    supervisor.ha_client.store.update(test_cfg.house.toggles.lighting_enabled, "on")
+
+    event = AudioAnomalyEvent(
+        camera="backyard",
+        transcript="check that gate",
+        duration_ms=2016,
+        vad_peak=0.91,
+        timestamp_iso="2026-12-30T16:00:00+00:00",
+        speech_ms=640,
+    )
+    await supervisor._on_audio_anomaly(event)
+    import json
+
+    audio_msgs = [
+        json.loads(payload) for topic, payload in published if topic == "perimeter/audio/backyard"
+    ]
+    assert len(audio_msgs) == 1
+    assert audio_msgs[0]["speech_ms"] == 640
+    assert audio_msgs[0]["transcript"] == "check that gate"
+    assert notified == []
+    assert supervisor.metrics.audio_anomalies == 1
+    assert (
+        supervisor.metrics.actions_suppressed_by_reason.get("audio_notify_outside_secure_or_quiet")
+        == 1
+    )
+    await supervisor.stop()
 
 
 def test_daytime_audio_anomaly_with_notify_off_suppresses_without_lighting(
@@ -953,7 +1217,23 @@ def test_daytime_audio_anomaly_with_notify_off_suppresses_without_lighting(
     decision = evaluate_audio_anomaly(event, snap, test_cfg)
     assert decision.actions == ()
     assert decision.suppressed is True
-    assert decision.reason == "audio_downstream_toggles_off"
+    assert decision.reason == "audio_notify_outside_secure_or_quiet"
+
+    quiet_off_toggles = PolicyToggles(
+        notifications_enabled="off",
+        garage_voice_enabled="on",
+        front_yard_announce_enabled="on",
+        delivery_announce_enabled="on",
+        lighting_enabled="off",
+        audio_sentinel_enabled="on",
+    )
+    quiet_snap = _daytime_clear_snapshot(
+        alarm_state="disarmed", quiet_hours="on", toggles=quiet_off_toggles
+    )
+    quiet_decision = evaluate_audio_anomaly(event, quiet_snap, test_cfg)
+    assert quiet_decision.actions == ()
+    assert quiet_decision.suppressed is True
+    assert quiet_decision.reason == "audio_downstream_toggles_off"
 
 
 def test_empty_private_zones_fails_closed_unless_allow_whole_frame(

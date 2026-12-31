@@ -60,13 +60,15 @@ class AudioMqttPublisher:
         LOGGER.debug("Published HA MQTT Discovery for camera=%s", camera)
 
     def publish_anomaly(self, event: AudioAnomalyEvent) -> None:
-        payload = {
+        payload: dict[str, Any] = {
             "camera": event.camera,
             "transcript": event.transcript,
             "duration_ms": event.duration_ms,
             "vad_peak": round(event.vad_peak, 4),
             "timestamp": event.timestamp_iso,
         }
+        if event.speech_ms is not None:
+            payload["speech_ms"] = event.speech_ms
         if event.snapshot_url:
             payload["snapshot_url"] = event.snapshot_url
         self._publish(self.state_topic(event.camera), json.dumps(payload), retain=True, qos=1)

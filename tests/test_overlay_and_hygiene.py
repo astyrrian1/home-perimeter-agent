@@ -194,7 +194,7 @@ def test_templates_override_policy_and_supervisor(tmp_path: Path) -> None:
     audio_dec = evaluate_audio_anomaly(audio_event, night_snap, cfg, templates=tpl)
     audio_notifs = [a for a in audio_dec.actions if isinstance(a, NotifyAction)]
     assert len(audio_notifs) == 1
-    assert audio_notifs[0].title == "[Backyard Sound Alert]"
+    assert audio_notifs[0].title == "Backyard Sound Alert"
 
     # create_app auto-loads templates.toml from overlay_dir into supervisor
     overlay = tmp_path / "overlay_app"

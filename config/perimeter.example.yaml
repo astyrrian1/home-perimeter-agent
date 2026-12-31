@@ -36,6 +36,8 @@ notifications:
   backend: auto  # auto | home_assistant | webhook | log
   mobile_service: notify.mobile_app_resident
   signal_service: notify.secondary_alert
+  signal_api_url: ""  # Optional direct signal-cli-rest-api base URL (e.g. http://192.0.2.30:8080)
+  signal_attach_snapshots: true
   frigate_proxy_base: /api/frigate/notifications
   dedupe_window_seconds: 120
   include_package_l0_cameras:
@@ -61,6 +63,7 @@ stt:
   model_id: ibm-granite/granite-speech-5.0-470m-turboctc
   timeout_seconds: 10.0
   min_words: 2
+  min_chars: 6
 
 audio_sentinel:
   hpf_cutoff_hz: 250.0

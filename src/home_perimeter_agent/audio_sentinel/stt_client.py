@@ -35,6 +35,53 @@ _FILLER_WORDS = frozenset(
         "umm",
     }
 )
+_SHORT_HALLUCINATION_STOPWORDS = frozenset(
+    {
+        "the",
+        "to",
+        "of",
+        "in",
+        "it",
+        "is",
+        "on",
+        "at",
+        "by",
+        "or",
+        "an",
+        "as",
+        "be",
+        "do",
+        "go",
+        "if",
+        "me",
+        "my",
+        "no",
+        "so",
+        "up",
+        "us",
+        "we",
+        "he",
+        "am",
+        "just",
+        "and",
+        "but",
+        "for",
+        "not",
+        "you",
+        "are",
+        "was",
+        "that",
+        "this",
+        "with",
+        "have",
+        "from",
+        "they",
+        "what",
+        "when",
+        "then",
+        "than",
+    }
+)
 
 
 def clean_stt_transcript(raw_text: str) -> str:
@@ -47,22 +94,30 @@ def clean_stt_transcript(raw_text: str) -> str:
 
 
 def extract_real_lexical_words(text: str) -> list[str]:
-    """Extract real lexical words excluding filler vocalizations."""
+    """Extract substantive lexical words excluding fillers and single-letter artifacts."""
     cleaned = clean_stt_transcript(text)
     if not cleaned:
         return []
-    words = [w for w in _WORD_RE.findall(cleaned) if w.lower() not in _FILLER_WORDS]
-    # Reject noise consisting solely of isolated single-letter artifacts like "a i".
-    if not any(len(w) >= 2 for w in words):
-        return []
-    return words
+    return [w for w in _WORD_RE.findall(cleaned) if len(w) >= 2 and w.lower() not in _FILLER_WORDS]
 
 
-def passes_word_gate(text: str, *, min_words: int = 2) -> tuple[bool, str, list[str]]:
+def passes_word_gate(
+    text: str,
+    *,
+    min_words: int = 2,
+    min_chars: int = 6,
+) -> tuple[bool, str, list[str]]:
     """Return (accepted, cleaned_transcript, real_words)."""
     cleaned = clean_stt_transcript(text)
     words = extract_real_lexical_words(cleaned)
-    return len(words) >= min_words, cleaned, words
+    if len(words) < min_words:
+        return False, cleaned, words
+    alnum_chars = sum(sum(ch.isalnum() for ch in w) for w in words)
+    if alnum_chars < min_chars:
+        return False, cleaned, words
+    if len(words) == 2 and all(w.lower() in _SHORT_HALLUCINATION_STOPWORDS for w in words):
+        return False, cleaned, words
+    return True, cleaned, words
 
 
 def encode_pcm_multipart(model_id: str, pcm16_16k: bytes) -> tuple[bytes, str]:
@@ -107,6 +162,7 @@ class GraniteSttClient:
         model_id: str = "ibm-granite/granite-speech-5.0-470m-turboctc",
         timeout_seconds: float = 10.0,
         min_words: int = 2,
+        min_chars: int = 6,
         doorbell_busy_check: Callable[[], Awaitable[bool]] | None = None,
         doorbell_busy_fresh_check: Callable[[], Awaitable[bool]] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -115,6 +171,7 @@ class GraniteSttClient:
         self._model_id = model_id
         self._timeout = httpx.Timeout(timeout_seconds)
         self._min_words = min_words
+        self._min_chars = min_chars
         self._doorbell_busy_check = doorbell_busy_check
         self._doorbell_busy_fresh_check = doorbell_busy_fresh_check
         self._transport = transport
@@ -231,7 +288,11 @@ class GraniteSttClient:
             latency_ms = (time.perf_counter() - t0) * 1000.0
 
         raw_text = str(payload.get("text") or "")
-        accepted, cleaned, words = passes_word_gate(raw_text, min_words=self._min_words)
+        accepted, cleaned, words = passes_word_gate(
+            raw_text,
+            min_words=self._min_words,
+            min_chars=self._min_chars,
+        )
         reason = (
             "accepted" if accepted else ("nospeech_or_empty" if not cleaned else "below_min_words")
         )
