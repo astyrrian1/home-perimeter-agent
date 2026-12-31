@@ -39,6 +39,7 @@ class LprInspection:
     plate_present: bool
     confidence: float | None = None
 
+
 _RETRYABLE_VLM_ERRORS = (
     httpx.ReadTimeout,
     httpx.ConnectTimeout,
@@ -271,7 +272,11 @@ def _parse_plate_fields(
     if not isinstance(raw_plate, str):
         return None
     normalized = re.sub(r"[^A-Z0-9]", "", raw_plate.upper())
-    if not normalized or normalized in _NON_PLATE_TOKENS or not re.fullmatch(plate_regex, normalized):
+    if (
+        not normalized
+        or normalized in _NON_PLATE_TOKENS
+        or not re.fullmatch(plate_regex, normalized)
+    ):
         return None
 
     raw_conf = parsed.get("plate_confidence", parsed.get("confidence", 0.0))
@@ -357,6 +362,8 @@ class LprVlmClient:
             else doorbell_busy_check
         )
         self._semaphore = asyncio.Semaphore(1)
+        self._consecutive_vlm_failures = 0
+        self._circuit_open_until = 0.0
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_seconds),
             limits=httpx.Limits(
@@ -434,7 +441,9 @@ class LprVlmClient:
         override_band_ratio: float | None = None,
     ) -> tuple[bytes, tuple[int, int], str] | None:
         max_w = override_max_width if override_max_width is not None else self._cfg.crop_max_width
-        max_h = override_max_height if override_max_height is not None else self._cfg.crop_max_height
+        max_h = (
+            override_max_height if override_max_height is not None else self._cfg.crop_max_height
+        )
         if self._cfg.snapshot_source == "direct_url":
             direct_url = self._resolve_direct_snapshot_url(
                 camera=camera,
@@ -534,6 +543,34 @@ class LprVlmClient:
             return cropped_jpg, crop_size, "vlm_4k"
         return None
 
+    def is_circuit_open(self) -> bool:
+        """Return True while VLM calls are paused after consecutive upstream failures."""
+        return (
+            self._cfg.circuit_breaker_threshold > 0
+            and self._cfg.circuit_breaker_cooldown_seconds > 0.0
+            and time.monotonic() < self._circuit_open_until
+        )
+
+    def _record_vlm_success(self) -> None:
+        self._consecutive_vlm_failures = 0
+        self._circuit_open_until = 0.0
+
+    def _record_vlm_failure(self, camera: str, exc: Exception) -> None:
+        threshold = self._cfg.circuit_breaker_threshold
+        cooldown = self._cfg.circuit_breaker_cooldown_seconds
+        if threshold <= 0 or cooldown <= 0.0:
+            return
+        self._consecutive_vlm_failures += 1
+        if self._consecutive_vlm_failures >= threshold:
+            self._circuit_open_until = time.monotonic() + cooldown
+            LOGGER.warning(
+                "[lpr-vlm:%s] VLM circuit breaker opened for %.0fs after %d consecutive failures (%s)",
+                camera,
+                cooldown,
+                self._consecutive_vlm_failures,
+                type(exc).__name__,
+            )
+
     async def read_plate(
         self,
         *,
@@ -551,6 +588,8 @@ class LprVlmClient:
         on_inspection: InspectionCallback | None = None,
     ) -> LprVlmResult | None:
         if not self._cfg.enabled:
+            return None
+        if self.is_circuit_open():
             return None
         has_direct = bool(
             self._cfg.snapshot_source == "direct_url"
@@ -585,6 +624,8 @@ class LprVlmClient:
         cropped_jpg, crop_size, source = fetched
 
         async with self._semaphore:
+            if self.is_circuit_open():
+                return None
             if stop_event is not None and stop_event.is_set():
                 LOGGER.debug("[lpr-vlm:%s] aborted (service stopping)", camera)
                 return None
@@ -630,9 +671,15 @@ class LprVlmClient:
                 try:
                     vlm_resp = await self._client.post(vlm_url, json=payload)
                     vlm_resp.raise_for_status()
+                    self._record_vlm_success()
                     break
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code >= 500:
+                        self._record_vlm_failure(camera, exc)
+                    raise
                 except _RETRYABLE_VLM_ERRORS as exc:
                     if attempt + 1 >= max_attempts:
+                        self._record_vlm_failure(camera, exc)
                         raise
                     if stop_event is not None and stop_event.is_set():
                         LOGGER.debug("[lpr-vlm:%s] retry aborted (service stopping)", camera)
@@ -766,6 +813,8 @@ class LprVlmClient:
         """
         if not self._cfg.base_url.strip():
             return None
+        if self.is_circuit_open():
+            return None
         if await self._check_doorbell_busy(camera, fresh=False, phase="vehicle-pre-lock"):
             return None
         t0 = time.perf_counter()
@@ -786,8 +835,14 @@ class LprVlmClient:
             return None
         cropped_jpg, crop_size, source = fetched
 
-        context_clause = f" Scene context: {scene_context.strip()}." if scene_context.strip() else ""
-        dir_clause = f" Observed motion direction: {direction}." if direction and direction != "unknown" else ""
+        context_clause = (
+            f" Scene context: {scene_context.strip()}." if scene_context.strip() else ""
+        )
+        dir_clause = (
+            f" Observed motion direction: {direction}."
+            if direction and direction != "unknown"
+            else ""
+        )
         plate_rule = (
             "ONLY set plate and plate_confidence if EVERY single character on the plate is razor-sharp and unmistakable; "
             'if any character is blurry, small, or uncertain, output "" and 0.0.'
@@ -799,7 +854,7 @@ class LprVlmClient:
             f"{context_clause}{dir_clause} "
             "Reply ONLY with a single JSON object with keys: "
             "plate, plate_confidence, color, make, model, body_style, commercial_brand, distinguishing_marks, prose. "
-            'commercial_brand is ONLY for business/delivery fleet livery (e.g., Amazon, UPS, FedEx, USPS, utility, contractor) — '
+            "commercial_brand is ONLY for business/delivery fleet livery (e.g., Amazon, UPS, FedEx, USPS, utility, contractor) — "
             'NEVER put the automaker/make in commercial_brand (leave "" for ordinary passenger vehicles). '
             f"{plate_rule} "
             'Use "" for unknown strings and 0.0 for unknown plate_confidence (do not guess). '
@@ -807,6 +862,8 @@ class LprVlmClient:
         )
 
         async with self._semaphore:
+            if self.is_circuit_open():
+                return None
             if stop_event is not None and stop_event.is_set():
                 return None
             if await self._check_doorbell_busy(camera, fresh=True, phase="vehicle-post-lock"):
@@ -822,7 +879,10 @@ class LprVlmClient:
                     {
                         "role": "user",
                         "content": [
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                            },
                             {"type": "text", "text": prompt_text},
                         ],
                     }
@@ -839,9 +899,15 @@ class LprVlmClient:
                 try:
                     vlm_resp = await self._client.post(vlm_url, json=payload)
                     vlm_resp.raise_for_status()
+                    self._record_vlm_success()
                     break
-                except _RETRYABLE_VLM_ERRORS:
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code >= 500:
+                        self._record_vlm_failure(camera, exc)
+                    raise
+                except _RETRYABLE_VLM_ERRORS as exc:
                     if attempt + 1 >= max_attempts:
+                        self._record_vlm_failure(camera, exc)
                         raise
                     backoff = self._cfg.retry_backoff_seconds
                     if backoff > 0.0:
@@ -854,7 +920,9 @@ class LprVlmClient:
                                 return None
                         else:
                             await asyncio.sleep(backoff)
-                    if await self._check_doorbell_busy(camera, fresh=True, phase="vehicle-pre-retry"):
+                    if await self._check_doorbell_busy(
+                        camera, fresh=True, phase="vehicle-pre-retry"
+                    ):
                         return None
             assert vlm_resp is not None
             body = vlm_resp.json()
@@ -870,7 +938,9 @@ class LprVlmClient:
         parsed = parse_vehicle_identification_response(
             content,
             plate_regex=plate_regex or self._cfg.plate_regex,
-            min_confidence=self._cfg.min_vlm_confidence if min_vlm_confidence is None else min_vlm_confidence,
+            min_confidence=self._cfg.min_vlm_confidence
+            if min_vlm_confidence is None
+            else min_vlm_confidence,
         )
         if parsed is None:
             if on_complete is not None:

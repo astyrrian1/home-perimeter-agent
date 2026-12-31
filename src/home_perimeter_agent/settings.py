@@ -158,6 +158,8 @@ class LprVlmConfig(BaseModel):
     min_car_area_ratio: float = Field(default=0.015, ge=0.0, le=1.0)
     plate_regex: str = r"^[A-Z0-9]{5,8}$"
     cooldown_seconds: float = Field(default=15.0, ge=0.0)
+    circuit_breaker_threshold: int = Field(default=2, ge=0, le=20)
+    circuit_breaker_cooldown_seconds: float = Field(default=60.0, ge=0.0, le=600.0)
     mqtt_prefix: str = "perimeter/lpr"
     ha_discovery_prefix: str = "homeassistant"
 
@@ -175,6 +177,7 @@ class PlateOcrConfig(BaseModel):
     plate_regex: str = r"^[A-Z0-9]{5,8}$"
     allow_override_frigate: bool = True
     allow_rescue_missing: bool = True
+    frigate_min_score_when_rejected: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class VehicleIdentifierConfig(BaseModel):

@@ -32,7 +32,7 @@ HealthOnFailure=restart
 Restart=on-failure
 RestartSec=5s
 TimeoutStartSec=60
-MemoryMax=512M
+MemoryMax=1G
 CPUQuota=100%
 
 [Install]

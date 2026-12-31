@@ -997,3 +997,173 @@ async def test_lpr_vlm_post_lock_fresh_checks_backoff_stop_and_status_errors() -
     assert proto_calls == 2
     assert retries == 1
     await proto_client.aclose()
+
+
+async def test_lpr_vlm_circuit_breaker_opens_skips_and_recovers() -> None:
+    snap_jpg = _make_jpeg(320, 240)
+    snap_calls = 0
+    vlm_calls = 0
+    should_timeout = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal snap_calls, vlm_calls
+        if request.url.path == "/api/frame.jpeg":
+            snap_calls += 1
+            return httpx.Response(200, content=snap_jpg)
+        vlm_calls += 1
+        if should_timeout:
+            raise httpx.ReadTimeout("vlm wedged")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "plate": "",
+                                    "plate_confidence": 0.0,
+                                    "color": "silver",
+                                    "make": "Toyota",
+                                    "model": "Camry",
+                                    "body_style": "sedan",
+                                    "commercial_brand": "",
+                                    "distinguishing_marks": "",
+                                    "prose": "Silver Toyota Camry passing.",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    cfg = LprVlmConfig(
+        enabled=True,
+        snapshot_source="go2rtc",
+        go2rtc_base_url="http://192.0.2.20:1984",
+        base_url="http://127.0.0.1:13324",
+        max_retries=0,
+        circuit_breaker_threshold=2,
+        circuit_breaker_cooldown_seconds=0.05,
+    )
+    client = LprVlmClient(cfg, transport=httpx.MockTransport(handler))
+
+    # Two consecutive timeouts open the circuit breaker.
+    with pytest.raises(httpx.ReadTimeout):
+        await client.identify_vehicle(
+            camera="street_ptz", event_id="cb-1", stream="street_ptz", box=None
+        )
+    assert client.is_circuit_open() is False
+    with pytest.raises(httpx.ReadTimeout):
+        await client.identify_vehicle(
+            camera="street_ptz", event_id="cb-2", stream="street_ptz", box=None
+        )
+    assert client.is_circuit_open() is True
+    assert snap_calls == 2
+    assert vlm_calls == 2
+
+    # While open, calls return None without fetching snapshots or hitting VLM.
+    assert (
+        await client.identify_vehicle(
+            camera="street_ptz", event_id="cb-3", stream="street_ptz", box=None
+        )
+        is None
+    )
+    assert (
+        await client.read_plate(camera="street_ptz", event_id="cb-4", stream="street_ptz", box=None)
+        is None
+    )
+    assert snap_calls == 2
+    assert vlm_calls == 2
+
+    # After cooldown expires, half-open call succeeds and closes/resets the circuit.
+    await asyncio.sleep(0.06)
+    assert client.is_circuit_open() is False
+    should_timeout = False
+    recovered = await client.identify_vehicle(
+        camera="street_ptz", event_id="cb-5", stream="street_ptz", box=None
+    )
+    assert recovered is not None
+    assert recovered.make == "Toyota"
+    assert client.is_circuit_open() is False
+    assert snap_calls == 3
+    assert vlm_calls == 3
+    await client.aclose()
+
+    # threshold=0 disables the circuit breaker.
+    disabled_cfg = cfg.model_copy(update={"circuit_breaker_threshold": 0})
+    should_timeout = True
+    disabled = LprVlmClient(disabled_cfg, transport=httpx.MockTransport(handler))
+    for i in range(3):
+        with pytest.raises(httpx.ReadTimeout):
+            await disabled.identify_vehicle(
+                camera="street_ptz", event_id=f"dis-{i}", stream="street_ptz", box=None
+            )
+    assert disabled.is_circuit_open() is False
+    await disabled.aclose()
+
+
+async def test_supervisor_vlm_circuit_open_suppresses_vlm_and_keeps_plate_ocr() -> None:
+    import time
+
+    from home_perimeter_agent.settings import PlateOcrConfig, VehicleIdentifierConfig
+    from home_perimeter_agent.triage.plate_ocr import PlateOcrResult
+
+    base_cfg = load_perimeter_config(EXAMPLE_CONFIG)
+    cam = base_cfg.cameras["street_ptz"].model_copy(
+        update={"vehicle_id_enabled": True, "lpr_vlm_stream": "street_ptz"}
+    )
+    cfg = base_cfg.model_copy(
+        update={
+            "lpr_vlm": LprVlmConfig(
+                enabled=True,
+                snapshot_source="go2rtc",
+                go2rtc_base_url="http://192.0.2.20:1984",
+                base_url="http://127.0.0.1:13324",
+                max_retries=0,
+                circuit_breaker_threshold=1,
+                circuit_breaker_cooldown_seconds=60.0,
+            ),
+            "vehicle_identifier": VehicleIdentifierConfig(enabled=True),
+            "plate_ocr": PlateOcrConfig(enabled=True, shadow_mode=False),
+            "cameras": {**base_cfg.cameras, "street_ptz": cam},
+        }
+    )
+    sup = PerimeterSupervisor(Settings(_env_file=None, ha_url="", mqtt_host=""), cfg)  # type: ignore[call-arg]
+    sup.lpr_vlm_client._consecutive_vlm_failures = 1
+    sup.lpr_vlm_client._circuit_open_until = time.monotonic() + 60.0
+
+    ocr_calls = 0
+
+    async def fake_ocr(**_kw: object) -> PlateOcrResult:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return PlateOcrResult(
+            plate="ABC1234",
+            min_char_confidence=0.98,
+            mean_char_confidence=0.99,
+            raw_plate_width=120,
+            raw_plate_height=48,
+            latency_ms=12.0,
+        )
+
+    sup.plate_ocr_client.read_plate = fake_ocr  # type: ignore[method-assign]
+    ev = PersonEvent(
+        event_id="evt-cb-ocr",
+        camera="street_ptz",
+        event_type="end",
+        label="car",
+        license_plate_box=(0.4, 0.5, 0.5, 0.55),
+        license_plate_box_score=0.9,
+    )
+    await sup._run_vehicle_identification(
+        ev,
+        cam,
+        direction="left_to_right",
+        entered_driveway=False,
+        plate_box_entry=((0.4, 0.5, 0.5, 0.55), 0.9),
+    )
+    assert sup.metrics.actions_suppressed_by_reason.get("vlm_circuit_open") == 1
+    assert ocr_calls == 1
+    await sup.stop()

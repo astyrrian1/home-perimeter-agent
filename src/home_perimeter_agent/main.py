@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -1059,6 +1060,9 @@ class PerimeterSupervisor:
     async def _run_lpr_vlm_second_pass(self, event: PersonEvent, cam: CameraConfig) -> None:
         if self._action_dedupe.is_seen(("lpr_vlm_rescued", event.event_id)):
             return
+        if self.lpr_vlm_client.is_circuit_open():
+            self.metrics.record_suppressed("vlm_circuit_open")
+            return
         stream = cam.lpr_vlm_stream or ""
         try:
             result = await self.lpr_vlm_client.read_plate(
@@ -1075,6 +1079,14 @@ class PerimeterSupervisor:
                 on_complete=self.metrics.record_lpr_complete,
                 on_inspection=self._on_lpr_inspection,
             )
+        except httpx.HTTPError as exc:
+            self.metrics.errors += 1
+            LOGGER.warning(
+                "[lpr-vlm:%s] second-pass VLM request failed (%s)",
+                event.camera,
+                type(exc).__name__,
+            )
+            return
         except Exception:
             self.metrics.errors += 1
             LOGGER.warning("[lpr-vlm:%s] second-pass request failed", event.camera, exc_info=True)
@@ -1298,32 +1310,44 @@ class PerimeterSupervisor:
                 else ""
             )
             frigate_score = event.license_plate_score
-            try:
-                ident = await self.lpr_vlm_client.identify_vehicle(
-                    camera=event.camera,
-                    event_id=event.event_id,
-                    stream=cam.lpr_vlm_stream or event.camera,
-                    box=event.box,
-                    label=event.label,
-                    snapshot_url=cam.lpr_vlm_snapshot_url,
-                    detect_width=cam.detect_width,
-                    detect_height=cam.detect_height,
-                    scene_context=cam.vehicle_id_scene_context,
-                    direction=direction,
-                    crop_max_width=vcfg.crop_max_width,
-                    crop_max_height=vcfg.crop_max_height,
-                    max_tokens=vcfg.max_tokens,
-                    plate_regex=vcfg.plate_regex,
-                    min_vlm_confidence=vcfg.min_vlm_confidence,
-                    allow_vlm_plate=cam.vehicle_id_allow_vlm_plate,
-                    stop_event=self._stop_event,
-                    on_retry=self.metrics.record_lpr_retry,
-                    on_complete=self.metrics.record_lpr_complete,
-                )
-            except Exception:
-                self.metrics.errors += 1
-                LOGGER.warning("[vehicle-id:%s] request failed", event.camera, exc_info=True)
+            if self.lpr_vlm_client.is_circuit_open():
+                self.metrics.record_suppressed("vlm_circuit_open")
                 ident = None
+            else:
+                try:
+                    ident = await self.lpr_vlm_client.identify_vehicle(
+                        camera=event.camera,
+                        event_id=event.event_id,
+                        stream=cam.lpr_vlm_stream or event.camera,
+                        box=event.box,
+                        label=event.label,
+                        snapshot_url=cam.lpr_vlm_snapshot_url,
+                        detect_width=cam.detect_width,
+                        detect_height=cam.detect_height,
+                        scene_context=cam.vehicle_id_scene_context,
+                        direction=direction,
+                        crop_max_width=vcfg.crop_max_width,
+                        crop_max_height=vcfg.crop_max_height,
+                        max_tokens=vcfg.max_tokens,
+                        plate_regex=vcfg.plate_regex,
+                        min_vlm_confidence=vcfg.min_vlm_confidence,
+                        allow_vlm_plate=cam.vehicle_id_allow_vlm_plate,
+                        stop_event=self._stop_event,
+                        on_retry=self.metrics.record_lpr_retry,
+                        on_complete=self.metrics.record_lpr_complete,
+                    )
+                except httpx.HTTPError as exc:
+                    self.metrics.errors += 1
+                    LOGGER.warning(
+                        "[vehicle-id:%s] VLM request failed (%s)",
+                        event.camera,
+                        type(exc).__name__,
+                    )
+                    ident = None
+                except Exception:
+                    self.metrics.errors += 1
+                    LOGGER.warning("[vehicle-id:%s] request failed", event.camera, exc_info=True)
+                    ident = None
 
             if self._action_dedupe.is_seen(("vehicle_id_done", event.event_id)):
                 return
@@ -1390,6 +1414,21 @@ class PerimeterSupervisor:
                     applied = False
                     if not ocr_res.accepted:
                         ocr_action = f"rejected_{ocr_res.reject_reason or 'unknown'}"
+                        if (
+                            not ocr_cfg.shadow_mode
+                            and ocr_cfg.frigate_min_score_when_rejected is not None
+                            and ocr_res.reject_reason in {"low_confidence", "invalid_plate"}
+                            and plate_source == "frigate"
+                            and (
+                                final_conf is None
+                                or final_conf < ocr_cfg.frigate_min_score_when_rejected
+                            )
+                        ):
+                            final_plate = ""
+                            final_conf = None
+                            plate_source = ""
+                            ocr_action = f"suppressed_frigate_{ocr_res.reject_reason}"
+                            applied = True
                     elif frigate_plate and ocr_res.plate == frigate_plate:
                         ocr_action = "agree"
                         if not ocr_cfg.shadow_mode:
