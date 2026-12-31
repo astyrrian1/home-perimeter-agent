@@ -1357,7 +1357,7 @@ class PerimeterSupervisor:
             )
 
             if (
-                (cam.arrival_context_source or entered_driveway)
+                entered_driveway
                 and self.state_backend.hydrated
                 and self.snapshot().toggles.can_garage_voice()
             ):

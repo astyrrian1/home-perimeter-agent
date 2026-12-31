@@ -560,3 +560,54 @@ async def test_allow_vlm_plate_false_enforced_and_on_complete_metrics() -> None:
     assert len(recorded) == 1
     assert recorded[0][1] is False
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_arrival_context_source_without_driveway_entry_does_not_push() -> None:
+    sup, published = _make_sup(
+        vehicle_id_enabled=True,
+        ledger_enabled=False,
+        driveway_zones=["Driveway_Area"],
+        arrival_source=True,
+    )
+    sup.ha_client._hydrated = True
+    sup.ha_client.store.update(sup.cfg.house.toggles.garage_voice_enabled, "on")
+    pushed_notes: list[str] = []
+
+    async def _fake_push(note: str, *, ttl_seconds: float) -> None:
+        del ttl_seconds
+        pushed_notes.append(note)
+
+    sup.context_sync.push_driveway_arrival = _fake_push  # type: ignore[method-assign]
+
+    async def _fake_identify(**_kw: Any) -> VehicleIdentification:
+        return VehicleIdentification(
+            camera="street_cam",
+            event_id="ev-passby",
+            plate="",
+            plate_confidence=0.0,
+            plate_source="",
+            color="silver",
+            make="Toyota",
+            model="Camry",
+            body_style="sedan",
+            commercial_brand="",
+            distinguishing_marks="",
+            prose="Silver Toyota Camry passing on street.",
+            latency_ms=420.0,
+            crop_size=(512, 340),
+            timestamp_iso="2026-12-31T17:15:00+00:00",
+        )
+
+    sup.lpr_vlm_client.identify_vehicle = _fake_identify  # type: ignore[method-assign]
+    ev = PersonEvent("ev-passby", "street_cam", "end", "car", zones=("road",))
+    await sup._run_vehicle_identification(
+        ev,
+        sup.cfg.cameras["street_cam"],
+        direction="right_to_left",
+        entered_driveway=False,
+    )
+
+    assert "perimeter/events/vehicle/identified" in [t for t, _ in published]
+    assert pushed_notes == []
+    await sup.stop()
