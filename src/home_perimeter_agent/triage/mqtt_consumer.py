@@ -92,16 +92,16 @@ def parse_review_payload(raw_payload: bytes | bytearray | str) -> ReviewEvent | 
 
 def _extract_license_plate_box(
     data: dict[str, Any],
-) -> tuple[tuple[float, float, float, float] | None, float | None]:
+) -> tuple[tuple[float, float, float, float] | None, float | None, bool]:
     """Extract highest-score license_plate box from snapshot.attributes or current_attributes."""
-    sources: list[Any] = []
+    sources: list[tuple[list[Any], bool]] = []
     snapshot = data.get("snapshot")
     if isinstance(snapshot, dict) and isinstance(snapshot.get("attributes"), list):
-        sources.append(snapshot["attributes"])
+        sources.append((snapshot["attributes"], True))
     if isinstance(data.get("current_attributes"), list):
-        sources.append(data["current_attributes"])
+        sources.append((data["current_attributes"], False))
 
-    for attrs in sources:
+    for attrs, from_snapshot in sources:
         best_box: tuple[float, float, float, float] | None = None
         best_score = -1.0
         for item in attrs:
@@ -136,8 +136,8 @@ def _extract_license_plate_box(
                 best_box = (x1, y1, x2, y2)
                 best_score = score
         if best_box is not None:
-            return best_box, (best_score if best_score >= 0.0 else None)
-    return None, None
+            return best_box, (best_score if best_score >= 0.0 else None), from_snapshot
+    return None, None, False
 
 
 def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | None:
@@ -220,7 +220,20 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
         except (TypeError, ValueError):
             box = None
 
-    license_plate_box, license_plate_box_score = _extract_license_plate_box(data)
+    license_plate_box, license_plate_box_score, license_plate_box_from_snapshot = (
+        _extract_license_plate_box(data)
+    )
+    snapshot_frame_time: float | None = None
+    snapshot_obj = data.get("snapshot")
+    if isinstance(snapshot_obj, dict):
+        raw_sft = snapshot_obj.get("frame_time")
+        if raw_sft is not None and not isinstance(raw_sft, bool):
+            try:
+                parsed_sft = float(raw_sft)
+                if math.isfinite(parsed_sft):
+                    snapshot_frame_time = parsed_sft
+            except (TypeError, ValueError):
+                snapshot_frame_time = None
 
     return PersonEvent(
         event_id=event_id,
@@ -234,6 +247,8 @@ def parse_event_payload(raw_payload: bytes | bytearray | str) -> PersonEvent | N
         license_plate_score=license_plate_score,
         license_plate_box=license_plate_box,
         license_plate_box_score=license_plate_box_score,
+        license_plate_box_from_snapshot=license_plate_box_from_snapshot,
+        snapshot_frame_time=snapshot_frame_time,
         box=box,
         stationary=data.get("stationary") is True,
     )

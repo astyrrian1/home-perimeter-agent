@@ -238,6 +238,8 @@ class PersonEvent:
     license_plate_score: float | None = None
     license_plate_box: tuple[float, float, float, float] | None = None
     license_plate_box_score: float | None = None
+    license_plate_box_from_snapshot: bool = False
+    snapshot_frame_time: float | None = None
     box: tuple[float, float, float, float] | None = None
     stationary: bool = False
 

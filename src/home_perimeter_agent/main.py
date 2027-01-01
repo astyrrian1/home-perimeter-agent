@@ -504,7 +504,7 @@ class PerimeterSupervisor:
         self._vehicle_start_centers: dict[str, tuple[float, float]] = {}
         self._vehicle_max_area: dict[str, float] = {}
         self._vehicle_plate_box: dict[
-            str, tuple[tuple[float, float, float, float], float | None]
+            str, tuple[tuple[float, float, float, float], float | None, bool, float | None]
         ] = {}
         self._seen_retained_topics: set[str] = set()
         self._idle_seed_task: asyncio.Task[None] | None = None
@@ -1173,13 +1173,30 @@ class PerimeterSupervisor:
 
     def _record_vehicle_plate_box(
         self, event: PersonEvent
-    ) -> tuple[tuple[float, float, float, float], float | None] | None:
+    ) -> tuple[tuple[float, float, float, float], float | None, bool, float | None] | None:
         cur_box = event.license_plate_box
         cur_score = event.license_plate_box_score
+        cur_from_snap = event.license_plate_box_from_snapshot
+        cur_snap_ft = event.snapshot_frame_time
         prev = self._vehicle_plate_box.get(event.event_id)
         best = prev
-        if cur_box is not None and (prev is None or (cur_score or 0.0) >= (prev[1] or 0.0)):
-            best = (cur_box, cur_score)
+        if cur_box is not None and cur_from_snap:
+            # Frigate's latest snapshot.attributes matches snapshot.jpg pixel-for-pixel,
+            # even when an earlier moving frame had a higher attribute score.
+            best = (cur_box, cur_score, True, cur_snap_ft)
+        elif (
+            prev is not None
+            and prev[2]
+            and cur_snap_ft is not None
+            and prev[3] is not None
+            and cur_snap_ft != prev[3]
+        ):
+            # Snapshot moved to a newer frame with no snapshot plate attribute; discard stale box.
+            best = (cur_box, cur_score, False, cur_snap_ft) if cur_box is not None else None
+        elif cur_box is not None and (
+            prev is None or (not prev[2] and (cur_score or 0.0) >= (prev[1] or 0.0))
+        ):
+            best = (cur_box, cur_score, False, cur_snap_ft)
         if event.event_type == "end":
             self._vehicle_plate_box.pop(event.event_id, None)
             return best
@@ -1190,6 +1207,8 @@ class PerimeterSupervisor:
             ):
                 self._vehicle_plate_box.pop(next(iter(self._vehicle_plate_box)))
             self._vehicle_plate_box[event.event_id] = best
+        else:
+            self._vehicle_plate_box.pop(event.event_id, None)
         return best
 
     def _maybe_schedule_vehicle_id(self, event: PersonEvent) -> bool:
@@ -1293,7 +1312,11 @@ class PerimeterSupervisor:
         direction: str,
         entered_driveway: bool,
         inflight_key: tuple[str, ...] | None = None,
-        plate_box_entry: tuple[tuple[float, float, float, float], float | None] | None = None,
+        plate_box_entry: (
+            tuple[tuple[float, float, float, float], float | None]
+            | tuple[tuple[float, float, float, float], float | None, bool, float | None]
+            | None
+        ) = None,
     ) -> None:
         try:
             if self._action_dedupe.is_seen(("vehicle_id_done", event.event_id)):
@@ -1377,7 +1400,12 @@ class PerimeterSupervisor:
             ocr_cfg = self.cfg.plate_ocr
             resolved_plate_entry = plate_box_entry
             if resolved_plate_entry is None and event.license_plate_box is not None:
-                resolved_plate_entry = (event.license_plate_box, event.license_plate_box_score)
+                resolved_plate_entry = (
+                    event.license_plate_box,
+                    event.license_plate_box_score,
+                    event.license_plate_box_from_snapshot,
+                    event.snapshot_frame_time,
+                )
             if (
                 ocr_cfg.enabled
                 and resolved_plate_entry is not None
@@ -1387,6 +1415,9 @@ class PerimeterSupervisor:
                 )
             ):
                 p_box = resolved_plate_entry[0]
+                p_from_snapshot = (
+                    bool(resolved_plate_entry[2]) if len(resolved_plate_entry) >= 3 else False
+                )
                 self.metrics.plate_ocr_requests += 1
                 try:
                     ocr_res = await self.plate_ocr_client.read_plate(
@@ -1458,6 +1489,21 @@ class PerimeterSupervisor:
                     if ocr_action in {"would_override", "would_rescue", "override", "rescue"}:
                         self.metrics.plate_ocr_shadow_diffs += 1
 
+                    LOGGER.info(
+                        "[plate-ocr:%s] event=%s action=%s ocr=%s min_conf=%.3f mean_conf=%.3f size=%dx%d box_from_snapshot=%s frigate=%s(%s)",
+                        event.camera,
+                        event.event_id,
+                        ocr_action,
+                        ocr_res.plate or "-",
+                        ocr_res.min_char_confidence,
+                        ocr_res.mean_char_confidence,
+                        ocr_res.raw_plate_width,
+                        ocr_res.raw_plate_height,
+                        p_from_snapshot,
+                        frigate_plate or "-",
+                        f"{frigate_score:.3f}" if frigate_score is not None else "-",
+                    )
+
                     self.activity_publisher.publish_event(
                         "lpr",
                         "ocr_shadow",
@@ -1472,6 +1518,7 @@ class PerimeterSupervisor:
                             "ocr_mean_conf": ocr_res.mean_char_confidence,
                             "raw_plate_w": ocr_res.raw_plate_width,
                             "raw_plate_h": ocr_res.raw_plate_height,
+                            "box_from_snapshot": p_from_snapshot,
                             "latency_ms": round(ocr_res.latency_ms, 1),
                             "shadow_mode": ocr_cfg.shadow_mode,
                             "action": ocr_action,

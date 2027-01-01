@@ -189,6 +189,7 @@ def test_parse_event_payload_prefers_snapshot_attributes() -> None:
     assert ev is not None
     assert ev.license_plate_box == (100.0, 200.0, 220.0, 248.0)
     assert ev.license_plate_box_score == pytest.approx(0.82)
+    assert ev.license_plate_box_from_snapshot is True
 
     # Falls back to current_attributes and ignores malformed/zero-area boxes.
     raw_fb = json.dumps(
@@ -198,7 +199,10 @@ def test_parse_event_payload_prefers_snapshot_attributes() -> None:
                 "id": "ev-lp-2",
                 "camera": "driveway_cam",
                 "label": "car",
-                "snapshot": {"attributes": [{"label": "license_plate", "box": [5, 5, 5, 20], "score": 0.9}]},
+                "snapshot": {
+                    "frame_time": 1700000001.5,
+                    "attributes": [{"label": "license_plate", "box": [5, 5, 5, 20], "score": 0.9}],
+                },
                 "current_attributes": [
                     {"label": "license_plate", "box": [300, 140, 180, 100], "score": 0.77},
                 ],
@@ -209,6 +213,8 @@ def test_parse_event_payload_prefers_snapshot_attributes() -> None:
     assert ev2 is not None
     assert ev2.license_plate_box == (180.0, 100.0, 300.0, 140.0)
     assert ev2.license_plate_box_score == pytest.approx(0.77)
+    assert ev2.license_plate_box_from_snapshot is False
+    assert ev2.snapshot_frame_time == pytest.approx(1700000001.5)
 
 
 @pytest.mark.asyncio
@@ -568,4 +574,155 @@ async def test_frigate_min_score_when_rejected_suppresses_noisy_frigate_plates()
     veh3 = next(p for t, p in published if t == "perimeter/events/vehicle/identified")
     assert veh3["data"]["plate"] == "SYC9242"
     assert veh3["data"]["plate_source"] == "frigate"
+    await sup.stop()
+
+
+@pytest.mark.asyncio
+async def test_record_vehicle_plate_box_tracks_latest_snapshot_box_not_stale_max_score() -> None:
+    sup, _published = _make_sup(ocr_enabled=True, shadow_mode=False)
+
+    # 1) Newer snapshot.attributes MUST overwrite an earlier higher-score snapshot box
+    #    because Frigate's snapshot.jpg reflects the latest thumbnail_data frame.
+    ev1 = parse_event_payload(
+        json.dumps(
+            {
+                "type": "update",
+                "after": {
+                    "id": "ev-move-1",
+                    "camera": "driveway_cam",
+                    "label": "car",
+                    "snapshot": {
+                        "frame_time": 100.0,
+                        "attributes": [
+                            {"label": "license_plate", "box": [100, 200, 200, 260], "score": 0.88}
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    ev2 = parse_event_payload(
+        json.dumps(
+            {
+                "type": "end",
+                "after": {
+                    "id": "ev-move-1",
+                    "camera": "driveway_cam",
+                    "label": "car",
+                    "snapshot": {
+                        "frame_time": 100.5,
+                        "attributes": [
+                            {"label": "license_plate", "box": [600, 500, 680, 555], "score": 0.80}
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    assert ev1 is not None
+    assert ev2 is not None
+    sup._record_vehicle_plate_box(ev1)
+    final_entry = sup._record_vehicle_plate_box(ev2)
+    assert final_entry is not None
+    assert final_entry[0] == (600.0, 500.0, 680.0, 555.0)
+    assert final_entry[1] == pytest.approx(0.80)
+
+    # 2) A snapshot.attributes box MUST beat a higher-score current_attributes box from earlier,
+    #    and a subsequent current_attributes box for the SAME snapshot frame must not overwrite it.
+    ev_cur_hi = parse_event_payload(
+        json.dumps(
+            {
+                "type": "update",
+                "after": {
+                    "id": "ev-move-2",
+                    "camera": "driveway_cam",
+                    "label": "car",
+                    "snapshot": {"frame_time": 200.0, "attributes": []},
+                    "current_attributes": [
+                        {"label": "license_plate", "box": [10, 10, 90, 60], "score": 0.94}
+                    ],
+                },
+            }
+        )
+    )
+    ev_snap = parse_event_payload(
+        json.dumps(
+            {
+                "type": "update",
+                "after": {
+                    "id": "ev-move-2",
+                    "camera": "driveway_cam",
+                    "label": "car",
+                    "snapshot": {
+                        "frame_time": 200.4,
+                        "attributes": [
+                            {"label": "license_plate", "box": [400, 300, 470, 355], "score": 0.78}
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    ev_same_snap_cur = parse_event_payload(
+        json.dumps(
+            {
+                "type": "end",
+                "after": {
+                    "id": "ev-move-2",
+                    "camera": "driveway_cam",
+                    "label": "car",
+                    "snapshot": {"frame_time": 200.4, "attributes": []},
+                    "current_attributes": [
+                        {"label": "license_plate", "box": [900, 700, 990, 760], "score": 0.96}
+                    ],
+                },
+            }
+        )
+    )
+    assert ev_cur_hi is not None
+    assert ev_snap is not None
+    assert ev_same_snap_cur is not None
+    sup._record_vehicle_plate_box(ev_cur_hi)
+    sup._record_vehicle_plate_box(ev_snap)
+    entry2 = sup._record_vehicle_plate_box(ev_same_snap_cur)
+    assert entry2 is not None
+    assert entry2[0] == (400.0, 300.0, 470.0, 355.0)
+
+    # 3) If Frigate replaces snapshot.jpg with a newer frame_time that has NO plate attribute,
+    #    discard the stale earlier snapshot's box rather than cropping the wrong frame.
+    ev_s1 = parse_event_payload(
+        json.dumps(
+            {
+                "type": "update",
+                "after": {
+                    "id": "ev-move-3",
+                    "camera": "driveway_cam",
+                    "label": "car",
+                    "snapshot": {
+                        "frame_time": 300.0,
+                        "attributes": [
+                            {"label": "license_plate", "box": [120, 220, 200, 270], "score": 0.85}
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    ev_s2_empty = parse_event_payload(
+        json.dumps(
+            {
+                "type": "end",
+                "after": {
+                    "id": "ev-move-3",
+                    "camera": "driveway_cam",
+                    "label": "car",
+                    "snapshot": {"frame_time": 300.8, "attributes": []},
+                },
+            }
+        )
+    )
+    assert ev_s1 is not None
+    assert ev_s2_empty is not None
+    sup._record_vehicle_plate_box(ev_s1)
+    assert sup._record_vehicle_plate_box(ev_s2_empty) is None
     await sup.stop()
